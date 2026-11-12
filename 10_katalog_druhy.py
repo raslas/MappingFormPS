@@ -16,6 +16,13 @@ Druh z terénu sa s druhom katalógu zhoduje, keď
 Výstup (prepíše sa celý, ostatné súbory sa len čítajú):
   KatalogDruhy  – Tax_id, kod_2023, druh_katalog, diag/konst/dom (0/1), etaz
   KatalogBiotopy – kod_2023, nazov_2023, skupina, nadradeny, n_diag/n_konst/n_dom
+  PredmetyOchrany – skuev, natura, nazov: biotopy, ktoré sú predmetom ochrany
+                  územia (predmety_ochrany_SKUEV.xlsx, hárok "biotopy")
+  NaturaKatalog  – natura, kod_2023: ktoré biotopy katalógu 2023 patria pod kód
+                  Natura 2000. Oboje číta 08_web_hotovo.py rovnako pre web
+                  ("biotopy predmety ochrany" v skuev.php). Kód Natura bez
+                  biotopu katalógu 2023 (9190) sa prevedie cez katalóg 2002
+                  a PrevodKatalogy.gpkg.
 
 Spustenie (po každej prestavbe databázy webu alebo zmene číselníka druhov):
     python 10_katalog_druhy.py [cesta\\botany_app.sqlite]
@@ -37,6 +44,7 @@ except Exception:
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BOT_DB = r"C:\wamp64\www\bot\data\botany_app.sqlite"
 LOOKUP_GPKG = os.path.join(SCRIPT_DIR, "MapovaniePrePS.gpkg")
+PREVOD_GPKG = os.path.join(SCRIPT_DIR, "PrevodKatalogy.gpkg")
 OUT_GPKG = os.path.join(SCRIPT_DIR, "KatalogDruhy.gpkg")
 
 # normalizácia názvov je tá istá ako pri dopĺňaní [kod_kbx] vo validácii
@@ -171,7 +179,62 @@ def counts(biotopy, druhy):
     return {k: tuple(v) for k, v in result.items()}
 
 
-def write_gpkg(path, biotopy, n_roles, rows, source):
+def read_predmety_ochrany():
+    """Predmety ochrany a prevod kódov na Natura 2000 tak, ako ich berie web.
+
+    Vráti (predmety, prevod, upozornenia): predmety = {SKUEV####: {natura: názov}},
+    prevod = [(katalog, kód, natura)] – výsledky read_predmety /
+    read_natura_prevod z 08_web_hotovo.py (None, ak sa zdroj nedá prečítať).
+    """
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "web_hotovo", os.path.join(SCRIPT_DIR, "08_web_hotovo.py"))
+        web = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(web)
+    except Exception as e:  # napr. chýba shapely/pyproj
+        return None, None, ["08_web_hotovo.py sa nedá načítať (%s)" % e]
+    predmety, chyba_p = web.read_predmety()
+    prevod, chyba_n = web.read_natura_prevod()
+    return predmety, prevod, [c for c in (chyba_p, chyba_n) if c]
+
+
+def read_prevod_2002(path=PREVOD_GPKG):
+    """{kód 2002: [kódy 2023]} z PrevodKatalogy.gpkg (bez zástupných '-')."""
+    if not os.path.exists(path):
+        return {}
+    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    try:
+        prevod = {}
+        for k02, k23 in con.execute("SELECT kod_2002, kod_2023 FROM PrevodKatalogy"):
+            k02, k23 = (k02 or "").strip(), (k23 or "").strip()
+            if k02 and k23 and k23 != "-" and k23 not in prevod.setdefault(k02, []):
+                prevod[k02].append(k23)
+        return prevod
+    finally:
+        con.close()
+
+
+def natura_katalog(prevod, biotopy, prevod_2002=None):
+    """Riadky NaturaKatalog [(natura, kod_2023)] v poradí katalógu.
+
+    Kód Natura, ktorý nemá žiadny biotop katalógu 2023, sa prevedie z jeho
+    biotopov katalógu 2002 cez prevod_2002 ({kód 2002: [kódy 2023]}).
+    """
+    k23, k02 = {}, {}
+    for source, kod, natura in prevod or ():
+        target = k23 if source == "katalog" else k02
+        target.setdefault(natura, set()).add(kod)
+    for natura, kody in k02.items():
+        if natura not in k23:
+            z_2002 = {k for kod in kody for k in (prevod_2002 or {}).get(kod, ())}
+            if z_2002:
+                k23[natura] = z_2002
+    poradie = {b["kod"]: (b["poradie"] or 0) for b in biotopy}
+    return [(natura, kod) for natura in sorted(k23)
+            for kod in sorted(k23[natura], key=lambda k: (poradie.get(k, 10 ** 6), k))]
+
+
+def write_gpkg(path, biotopy, n_roles, rows, source, predmety=None, natura_rows=()):
     """Zapíše GeoPackage len s tabuľkami atribútov (bez geometrie)."""
     tmp = path + ".tmp"
     if os.path.exists(tmp):
@@ -209,12 +272,20 @@ def write_gpkg(path, biotopy, n_roles, rows, source):
                 "Tax_id" MEDIUMINT, "kod_2023" TEXT, "druh_katalog" TEXT,
                 "diag" MEDIUMINT, "konst" MEDIUMINT, "dom" MEDIUMINT, "etaz" TEXT);
             CREATE INDEX "KatalogDruhy_Tax_id" ON "KatalogDruhy" ("Tax_id");
+            CREATE TABLE "PredmetyOchrany" (
+                "fid" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "skuev" TEXT, "natura" TEXT, "nazov" TEXT);
+            CREATE INDEX "PredmetyOchrany_skuev" ON "PredmetyOchrany" ("skuev");
+            CREATE TABLE "NaturaKatalog" (
+                "fid" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                "natura" TEXT, "kod_2023" TEXT);
         """)
         note = "Katalóg biotopov 2023 z %s, %s" % (source, datetime.now().strftime("%Y-%m-%d %H:%M"))
         con.executemany(
             "INSERT INTO gpkg_contents (table_name, data_type, identifier, description, srs_id) "
             "VALUES (?, 'attributes', ?, ?, 0)",
-            [("KatalogBiotopy", "KatalogBiotopy", note), ("KatalogDruhy", "KatalogDruhy", note)])
+            [(t, t, note) for t in ("KatalogBiotopy", "KatalogDruhy",
+                                    "PredmetyOchrany", "NaturaKatalog")])
         con.executemany(
             "INSERT INTO KatalogBiotopy (kod_2023, nazov_2023, skupina, nadradeny, "
             "n_diag, n_konst, n_dom, poradie) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -223,6 +294,12 @@ def write_gpkg(path, biotopy, n_roles, rows, source):
         con.executemany(
             "INSERT INTO KatalogDruhy (Tax_id, kod_2023, druh_katalog, diag, konst, dom, etaz) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+        con.executemany(
+            "INSERT INTO PredmetyOchrany (skuev, natura, nazov) VALUES (?, ?, ?)",
+            [(skuev, natura, nazov) for skuev, kody in sorted((predmety or {}).items())
+             for natura, nazov in sorted(kody.items())])
+        con.executemany("INSERT INTO NaturaKatalog (natura, kod_2023) VALUES (?, ?)",
+                        natura_rows)
         con.commit()
     finally:
         con.close()
@@ -251,7 +328,10 @@ def main(argv):
         lkp.close()
 
     rows = match(taxa, druhy, groups, names_by_key)
-    write_gpkg(OUT_GPKG, biotopy, counts(biotopy, druhy), rows, bot_path)
+    predmety, prevod, upozornenia = read_predmety_ochrany()
+    natura_rows = natura_katalog(prevod, biotopy, read_prevod_2002())
+    write_gpkg(OUT_GPKG, biotopy, counts(biotopy, druhy), rows, bot_path,
+               predmety, natura_rows)
 
     matched = {r[0] for r in rows}
     covered = {(r[1], r[2]) for r in rows}
@@ -259,6 +339,10 @@ def main(argv):
     print("Taxónov číselníka: %d, z toho v katalógu: %d" % (len(taxa), len(matched)))
     print("Druhov katalógu bez taxónu v číselníku: %d"
           % len({(d["kod"], d["druh"]) for d in druhy} - covered))
+    for text in upozornenia:
+        print("UPOZORNENIE: predmety ochrany nebudú úplné – %s." % text)
+    print("Predmety ochrany: %d území, %d kódov Natura -> %d biotopov katalógu 2023"
+          % (len(predmety or {}), len({n for n, _k in natura_rows}), len(natura_rows)))
     print("Zapísané: %s (%d riadkov)" % (OUT_GPKG, len(rows)))
 
 

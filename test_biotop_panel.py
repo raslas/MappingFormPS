@@ -188,3 +188,77 @@ def test_builder_matches_species_aggregates_and_synonyms(tmp_path):
     assert (1, "LKP03a", "Sesleria albicans") not in got
     assert {r[6] for r in rows if r[2] == "Salix alba"} == {"E2,E3"}
     assert katalog_druhy.counts(biotopy, druhy)["LES01"] == (1, 1, 1)
+
+
+NATURA = {"6510": ["LKP03", "LKP03a", "LKP01"], "91E0": ["LES01"], "9999": []}
+
+
+def test_mark_predmety_uses_code_and_parent():
+    katalog = dict(KATALOG)
+    katalog[9] = [("LKP03a", "Cynosurus cristatus", 1, 0, 0, frozenset())]
+    results, _ = panel["score_biotopes"]([(1, "E1", "Arrhenatherum elatius"),
+                                          (4, "E1", "Salvia pratensis"),
+                                          (9, "E1", "Cynosurus cristatus")],
+                                         katalog, BIOTOPY)
+    natura = {"6510": ["LKP01", "LKP03"]}
+    panel["mark_predmety"](results, [("6510", "Kosné lúky")], natura, BIOTOPY)
+    got = {r["kod"]: r["predmet"] for r in results}
+    assert got == {"LKP01": "6510", "LKP03a": "6510", "TRA01": None}
+    html = panel["render_html"](results, [], BIOTOPY, 3)
+    assert "predmet ochrany 6510" in html
+
+
+def test_render_predmety_html():
+    results, _ = score([(1, "E1", "Arrhenatherum elatius")])
+    predmety = [("6510", "Nížinné kosné lúky"), ("91E0", "Lužné lesy"), ("9999", "Iné")]
+    html = panel["render_predmety_html"]("SKUEV0870", predmety, NATURA, results,
+                                         BIOTOPY, ["LKP03a"])
+    assert "predmety ochrany SKUEV0870" in html
+    assert ('<b>6510</b> <span style="color:#888"><a href="http://localhost/bot/'
+            '?biotope=katalog:LKP03a">' in html and "Nížinné" not in html)
+    assert "diag 1/19 &middot; dom 1/6 &middot; konšt 1/28" in html
+    # nadradený LKP03 bez vlastných druhov sa vynechá, zapísaný LKP03a má fajku
+    assert "katalog:LKP03\"" not in html
+    assert "&#10003;" in html.split("<b>91E0</b>")[0]
+    assert '<span style="color:#888"><a href="http://localhost/bot/?biotope=katalog:LES01">' in html
+    assert "bez biotopu Katalógu" in html.split("<b>9999</b>")[1]
+
+
+def test_render_predmety_html_messages():
+    render = panel["render_predmety_html"]
+    assert "spusti 10_katalog_druhy.py" in render("SKUEV0870", None, {}, [], BIOTOPY)
+    assert "nemá vyplnené SKUEV" in render(None, [], {}, [], BIOTOPY)
+    assert "žiadne biotopy" in render("SKUEV0001", [], {}, [], BIOTOPY)
+
+
+def test_natura_katalog_order_and_2002_fallback():
+    biotopy = [{"kod": "LKP01", "poradie": 2}, {"kod": "LKP02", "poradie": 1},
+               {"kod": "LES03.9", "poradie": 5}]
+    prevod = [("katalog", "LKP01", "6510"), ("katalog", "LKP02", "6510"),
+              ("katalog2002", "Lk1", "6510"), ("katalog2002", "Ls3.6", "9190")]
+    rows = katalog_druhy.natura_katalog(prevod, biotopy, {"Ls3.6": ["LES03.9"],
+                                                          "Lk1": ["XXX"]})
+    assert rows == [("6510", "LKP02"), ("6510", "LKP01"), ("9190", "LES03.9")]
+
+
+def test_counts_link_to_matching_species_records():
+    results, _ = score([(1, "E1", "Arrhenatherum elatius", 11),
+                        (2, "E1", "Trisetum flavescens", 12),
+                        (5, "E1", "Trisetum flavescens subsp. x", 15),
+                        (4, "E1", "Salvia pratensis", 14)])
+    lkp01 = next(r for r in results if r["kod"] == "LKP01")
+    assert lkp01["ids"] == {"diag": {11, 12, 15}, "dom": {11}, "konst": {11}}
+    html = panel["render_html"](results, [], BIOTOPY, 4)
+    assert '<a href="druhy:LKP01:diag">diag 2/19</a>' in html
+    assert '<a href="druhy:LKP01:konst">konšt 1/28</a>' in html
+    # nulový počet nie je odkaz
+    assert "dom 0/5" in html and "druhy:LKP02:dom" not in html
+    # za kódom hneď počty (bez názvu biotopu), pod tým diagnostické a dominantné druhy
+    assert ('katalog:LKP01">LKP01</a></b> <small><a href="druhy:LKP01:diag">' in html
+            and "Nížinné" not in html)
+    assert ("diagnostické:</span> Arrhenatherum elatius, Trisetum flavescens" in html
+            and "dominantné:</span> Arrhenatherum elatius" in html)
+    assert "konštantné" not in html
+    predmety = panel["render_predmety_html"]("SKUEV0870", [("6510", "x")],
+                                             {"6510": ["LKP01"]}, results, BIOTOPY)
+    assert '<a href="druhy:LKP01:dom">dom 1/6</a>' in predmety

@@ -782,8 +782,14 @@ Item {
 #
 # Panel at the top of the Druhy tab (QGIS desktop only for now) that lists the
 # Katalóg biotopov 2023 biotopes the polygon's species point to: how many of
-# each biotope's diagnostic, dominant and constant species are recorded, which
-# ones, and whether the biotope is already in tblHabBiotopy. The catalogue comes
+# each biotope's diagnostic, dominant and constant species are recorded (a click
+# on a count selects those tblHabDruhy records, so the relation editor below
+# highlights them; a second click clears it) and whether the biotope is already
+# in tblHabBiotopy. Above that list it
+# shows the biotopes that are conservation targets (predmety ochrany) of the
+# polygon's SKUEV, the same ones skuev.php of the Hotovo web shows, with their
+# Katalóg 2023 units and how the polygon's species match them; target
+# biotopes in the list get a "predmet ochrany" mark. The catalogue comes
 # from KatalogDruhy.gpkg next to the project, built by 10_katalog_druhy.py from
 # the Botany Explorer database (catalogue species already resolved to Tax_id).
 # The panel reads that file directly, so it is not a project layer and nothing
@@ -796,9 +802,12 @@ _BIOTOP_SCORE_CODE = r'''
 BOT_URL = "http://localhost/bot/?biotope=katalog:"
 # váha druhu podľa roly v katalógu (diagnostický > dominantný > konštantný)
 WEIGHTS = {"diag": 3, "dom": 2, "konst": 1}
-# (rola, skratka v počtoch, nadpis zoznamu druhov – None = druhy sa nevypisujú)
-ROLE_LABELS = (("diag", "diag", "diagnostické"), ("dom", "dom", "dominantné"),
-               ("konst", "konšt", None))
+# (rola, skratka v počtoch)
+ROLE_LABELS = (("diag", "diag"), ("dom", "dom"), ("konst", "konšt"))
+# (rola, nadpis) – druhy katalógu, ktoré sa pri biotope vypíšu menom
+SPECIES_LISTS = (("diag", "diagnostické"), ("dom", "dominantné"))
+# odkaz na počet druhov – klik označí tieto druhy v zozname: druhy:<kód>:<rola>
+DRUHY_URL = "druhy:"
 MAX_ROWS = 8
 
 
@@ -807,10 +816,24 @@ def _html(text):
             .replace(">", "&gt;").replace('"', "&quot;"))
 
 
+def _counts_html(r, only_hits=False):
+    """'diag 4/19 · dom 1/6 · konšt 12/28' – nenulový počet je odkaz, ktorý
+    v zozname druhov označí zodpovedajúce záznamy."""
+    parts = []
+    for key, short in ROLE_LABELS:
+        if only_hits and not r[key]:
+            continue
+        text = "%s %d/%d" % (short, len(r[key]), r["n_" + key])
+        if r.get("ids", {}).get(key):
+            text = '<a href="%s%s:%s">%s</a>' % (DRUHY_URL, _html(r["kod"]), key, text)
+        parts.append(text)
+    return " &middot; ".join(parts)
+
+
 def score_biotopes(druhy, katalog, biotopy, zapisane=()):
     """Biotopy, na ktoré ukazujú druhy polygónu, od najlepšej zhody.
 
-    druhy    – [(Tax_id, etáž, názov)] záznamy tblHabDruhy polygónu
+    druhy    – [(Tax_id, etáž, názov[, id prvku])] záznamy tblHabDruhy polygónu
     katalog  – {Tax_id: [(kód, druh katalógu, diag, konst, dom, etáže)]},
                etáže = množina ('E3', ...), prázdna = ľubovoľná etáž
     biotopy  – {kód: (názov, nadradený kód, n_diag, n_konst, n_dom)}
@@ -818,25 +841,29 @@ def score_biotopes(druhy, katalog, biotopy, zapisane=()):
 
     Vráti (výsledky, zapísané bez zhody). Výsledok je dict s kľúčmi kod, nazov,
     diag/konst/dom ({druh katalógu: [názvy z terénu]}), n_diag/n_konst/n_dom,
-    skore a zapisany. Druh katalógu sa ráta raz, aj keď ho v teréne pokrýva
+    ids ({rola: {id prvkov tblHabDruhy}}), skore a zapisany. Druh katalógu sa ráta raz, aj keď ho v teréne pokrýva
     viac záznamov (druh aj jeho poddruh). Druh s etážou v katalógu sa ráta len
     vtedy, keď je zapísaný v tej istej etáži (alebo etáž chýba).
     """
     zapisane = {str(z).strip().upper() for z in zapisane if z and str(z).strip()}
     hits = {}
-    for tax_id, etaz, nazov in druhy:
+    for tax_id, etaz, nazov, *rest in druhy:
         if tax_id is None:
             continue
+        fid = rest[0] if rest else None
         etaz = (etaz or "").strip().upper()
         for kod, druh, diag, konst, dom, etaze in katalog.get(tax_id, ()):
             if etaz and etaze and etaz not in etaze:
                 continue
-            h = hits.setdefault(kod, {"diag": {}, "konst": {}, "dom": {}})
+            h = hits.setdefault(kod, {"diag": {}, "konst": {}, "dom": {},
+                                      "ids": {"diag": set(), "konst": set(), "dom": set()}})
             for role, flag in (("diag", diag), ("konst", konst), ("dom", dom)):
                 if flag:
                     names = h[role].setdefault(druh, [])
                     if nazov and nazov not in names:
                         names.append(nazov)
+                    if fid is not None:
+                        h["ids"][role].add(fid)
 
     def recorded(kod):
         info = biotopy.get(kod)
@@ -849,7 +876,7 @@ def score_biotopes(druhy, katalog, biotopy, zapisane=()):
         results.append({
             "kod": kod, "nazov": nazov, "diag": h["diag"], "konst": h["konst"],
             "dom": h["dom"], "n_diag": n_diag, "n_konst": n_konst, "n_dom": n_dom,
-            "skore": sum(WEIGHTS[r] * len(h[r]) for r in WEIGHTS),
+            "ids": h["ids"], "skore": sum(WEIGHTS[r] * len(h[r]) for r in WEIGHTS),
             "zapisany": recorded(kod),
         })
     results.sort(key=lambda r: (-r["skore"], -len(r["diag"]),
@@ -880,13 +907,13 @@ def render_html(results, missing, biotopy, druhy_count, max_rows=MAX_ROWS):
     for r in shown:
         mark = (' <span style="color:#2e7d32"><b>&#10003; zapísaný</b></span>'
                 if r["zapisany"] else "")
-        counts = " &middot; ".join("%s %d/%d" % (short, len(r[key]), r["n_" + key])
-                                   for key, short, _title in ROLE_LABELS)
-        lines = ['<b><a href="%s%s">%s</a></b> %s%s<br><small>%s</small>'
-                 % (BOT_URL, _html(r["kod"]), _html(r["kod"]), _html(r["nazov"]),
-                    mark, counts)]
-        for key, _short, title in ROLE_LABELS:
-            if title and r[key]:
+        if r.get("predmet"):
+            mark += (' <span style="color:#1565c0"><b>&#9733; predmet ochrany %s</b></span>'
+                     % _html(r["predmet"]))
+        lines = ['<b><a href="%s%s">%s</a></b> <small>%s</small>%s'
+                 % (BOT_URL, _html(r["kod"]), _html(r["kod"]), _counts_html(r), mark)]
+        for key, title in SPECIES_LISTS:
+            if r[key]:
                 lines.append('<br><small><span style="color:#555">%s:</span> %s</small>'
                              % (title, _html(", ".join(sorted(r[key])))))
         parts.append("".join(lines))
@@ -906,6 +933,68 @@ def render_html(results, missing, biotopy, druhy_count, max_rows=MAX_ROWS):
                     "ani dominantný druh." % _html(kod))
         parts.append('<span style="color:#c62828">&#9888; %s</span>' % text)
     return "<br><br>".join(parts)
+
+
+def mark_predmety(results, predmety, natura_katalog, biotopy):
+    """Doplní výsledkom kľúč predmet – kód Natura 2000, ak je biotop (alebo jeho
+    nadradený biotop) predmetom ochrany územia, inak None.
+
+    predmety       – [(kód Natura, názov)] predmety ochrany územia
+    natura_katalog – {kód Natura: [kódy katalógu 2023]}
+    """
+    kody = {}
+    for natura, _nazov in predmety or ():
+        for kod in natura_katalog.get(natura, ()):
+            kody.setdefault(kod.upper(), natura)
+    for r in results:
+        parent = (biotopy.get(r["kod"]) or ("", None))[1]
+        r["predmet"] = kody.get(r["kod"].upper()) or (
+            kody.get(parent.upper()) if parent else None)
+    return results
+
+
+def render_predmety_html(skuev, predmety, natura_katalog, results, biotopy, zapisane=()):
+    """HTML so zoznamom biotopov – predmetov ochrany územia.
+
+    Za každým kódom Natura 2000 (bez názvu) sú biotopy katalógu 2023, ktoré podeň patria,
+    s počtom zhodných druhov polygónu; zapísaný biotop má fajku. Nadradený
+    biotop bez vlastných druhov sa vynechá, keď sú v zozname jeho podjednotky.
+    predmety = None znamená, že KatalogDruhy.gpkg tieto údaje ešte nemá.
+    """
+    if predmety is None:
+        return "<i>V KatalogDruhy.gpkg chýbajú predmety ochrany – spusti 10_katalog_druhy.py.</i>"
+    if not skuev:
+        return "<i>Polygón nemá vyplnené SKUEV – predmety ochrany sa nedajú zobraziť.</i>"
+    if not predmety:
+        return "<i>%s nemá medzi predmetmi ochrany žiadne biotopy.</i>" % _html(skuev)
+    zapisane = {str(z).strip().upper() for z in zapisane if z and str(z).strip()}
+    by_kod = {r["kod"]: r for r in results}
+
+    def recorded(kod):
+        parent = (biotopy.get(kod) or ("", None))[1]
+        return kod.upper() in zapisane or bool(parent and parent.upper() in zapisane)
+
+    lines = ["<b>Biotopy – predmety ochrany %s</b>" % _html(skuev)]
+    for natura, _nazov in predmety:
+        kody = natura_katalog.get(natura, [])
+        parents = {(biotopy.get(k) or ("", None))[1] for k in kody}
+        items = []
+        for kod in kody:
+            r = by_kod.get(kod)
+            hit = bool(r and r["skore"] > 0)
+            if kod in parents and not hit and kod.upper() not in zapisane:
+                continue
+            text = '<a href="%s%s">%s</a>' % (BOT_URL, _html(kod), _html(kod))
+            if hit:
+                text += " " + _counts_html(r, only_hits=True)
+            else:
+                text = '<span style="color:#888">%s</span>' % text
+            if recorded(kod):
+                text += ' <span style="color:#2e7d32"><b>&#10003;</b></span>'
+            items.append(text)
+        detail = ", ".join(items) if items else "<i>bez biotopu Katalógu biotopov 2023</i>"
+        lines.append("<b>%s</b> %s" % (_html(natura), detail))
+    return "<br>".join(lines)
 '''
 
 _FORM_INIT_CODE = r'''# -*- coding: utf-8 -*-
@@ -921,6 +1010,7 @@ import sqlite3
 from pathlib import Path
 
 from qgis.PyQt.QtCore import QTimer
+from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (
     QBoxLayout,
     QGridLayout,
@@ -934,11 +1024,16 @@ from qgis.PyQt.QtWidgets import (
     QWidget,
 )
 from qgis.core import QgsFeature, QgsFeatureRequest, QgsMessageLog, QgsProject
+from qgis.PyQt import sip
 
 try:
     from qgis.gui import QgsCollapsibleGroupBox as _PanelBox
 except ImportError:
     _PanelBox = QGroupBox
+try:
+    from qgis.gui import QgsAttributeTableFilterModel
+except ImportError:
+    QgsAttributeTableFilterModel = None
 
 DRUHY_LAYER = "tblHabDruhy"
 DRUHY_TAB = "Druhy"
@@ -1109,7 +1204,9 @@ def _plain(value):
 
 
 def _load_katalog():
-    """(katalog, biotopy) z KatalogDruhy.gpkg v priečinku projektu."""
+    """(katalog, biotopy, predmety, natura_katalog) z KatalogDruhy.gpkg v priečinku
+    projektu. predmety = {SKUEV####: [(natura, názov)]}; zo staršieho gpkg bez
+    predmetov ochrany sú predmety None."""
     path = os.path.join(QgsProject.instance().homePath(), KATALOG_FILE)
     if not os.path.exists(path):
         raise FileNotFoundError("Chýba %s v priečinku projektu – spusti "
@@ -1128,20 +1225,42 @@ def _load_katalog():
                        for kod, nazov, nadradeny, n_diag, n_konst, n_dom in con.execute(
                            "SELECT kod_2023, nazov_2023, nadradeny, n_diag, n_konst, n_dom "
                            "FROM KatalogBiotopy")}
+            predmety, natura_katalog = None, {}
+            tables = {t for (t,) in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if {"PredmetyOchrany", "NaturaKatalog"} <= tables:
+                predmety = {}
+                for skuev, natura, nazov in con.execute(
+                        "SELECT skuev, natura, nazov FROM PredmetyOchrany ORDER BY fid"):
+                    predmety.setdefault(skuev, []).append((natura, nazov or ""))
+                for natura, kod in con.execute(
+                        "SELECT natura, kod_2023 FROM NaturaKatalog ORDER BY fid"):
+                    natura_katalog.setdefault(natura, []).append(kod)
         finally:
             con.close()
-        _mozne_biotopy_cache.update(stamp=stamp, data=(katalog, biotopy))
+        _mozne_biotopy_cache.update(stamp=stamp, data=(katalog, biotopy, predmety,
+                                                       natura_katalog))
     return _mozne_biotopy_cache["data"]
 
 
-def _children(layer_name, recordid, fields):
-    """Záznamy podriadenej tabuľky polygónu (aj neuložené) ako n-tice hodnôt."""
+def _children(layer_name, recordid, fields, with_id=False):
+    """Záznamy podriadenej tabuľky polygónu (aj neuložené) ako n-tice hodnôt;
+    s with_id=True je na konci n-tice aj id prvku."""
     layers = QgsProject.instance().mapLayersByName(layer_name)
     if not layers:
         return []
     value = recordid if recordid.lstrip("-").isdigit() else "'%s'" % recordid.replace("'", "''")
     request = QgsFeatureRequest().setFilterExpression('"fkRECORDID" = %s' % value)
-    return [tuple(_plain(f[name]) for name in fields) for f in layers[0].getFeatures(request)]
+    return [tuple(_plain(f[name]) for name in fields) + ((f.id(),) if with_id else ())
+            for f in layers[0].getFeatures(request)]
+
+
+def _skuev(value):
+    """'SKUEV0870' / '870' -> 'SKUEV0870', inak None."""
+    text = str(value or "").strip().upper()
+    if re.fullmatch(r"\d{1,4}", text):
+        text = "SKUEV" + text.zfill(4)
+    return text if re.fullmatch(r"SKUEV\d{4}", text) else None
 
 
 def _as_int(value):
@@ -1193,9 +1312,12 @@ class _MozneBiotopy(_PanelBox):
         self._dialog = dialog
         self._feature = feature
         self.browser = QTextBrowser(self)
-        self.browser.setOpenExternalLinks(True)
+        # odkazy rieši _on_link: počty druhov označia druhy, ostatné sa otvoria v prehliadači
+        self.browser.setOpenLinks(False)
+        self.browser.anchorClicked.connect(self._on_link)
+        self._results = {}
         self.browser.setMinimumHeight(80)
-        self.browser.setMaximumHeight(260)
+        self.browser.setMaximumHeight(360)
         box = QVBoxLayout(self)
         box.setContentsMargins(4, 4, 4, 4)
         box.addWidget(self.browser)
@@ -1227,19 +1349,72 @@ class _MozneBiotopy(_PanelBox):
         except RuntimeError:
             pass  # formulár je už zatvorený
 
+    def _on_link(self, url):
+        text = url.toString()
+        if not text.startswith(DRUHY_URL):
+            QDesktopServices.openUrl(url)
+            return
+        kod, _sep, role = text[len(DRUHY_URL):].rpartition(":")
+        ids = ((self._results.get(kod) or {}).get("ids") or {}).get(role) or set()
+        layers = QgsProject.instance().mapLayersByName(DRUHY_LAYER)
+        if not layers:
+            return
+        layer = layers[0]
+        # druhý klik na ten istý počet označenie zruší
+        if ids and set(layer.selectedFeatureIds()) == ids:
+            layer.removeSelection()
+        else:
+            self._selected_on_top(layer)
+            layer.selectByIds(sorted(ids))
+
+    def _selected_on_top(self, layer):
+        """Označené druhy sa v zozname druhov (tabuľka aj zoznam vo formulári)
+        presunú navrch – ako "Presunúť výber navrch" v tabuľke atribútov."""
+        if QgsAttributeTableFilterModel is None:
+            return
+        try:
+            # sip vracia objekty len ako základné triedy Qt – hľadá sa podľa mena triedy
+            for table in self._dialog.findChildren(QWidget):
+                # tabuľka nenačítaného editora relácie (iná karta) ešte nemá model
+                if (table.metaObject().className() != "QgsAttributeTableView"
+                        or table.model() is None):
+                    continue
+                model = sip.cast(table.model(), QgsAttributeTableFilterModel)
+                if model.layer() is None or model.layer().id() != layer.id():
+                    continue
+                model.setSelectedOnTop(True)  # zoznam vo formulári používa ten istý model
+                dual = table.parentWidget()
+                while dual is not None and dual.metaObject().className() != "QgsDualView":
+                    dual = dual.parentWidget()
+                for view in (dual or table).findChildren(QWidget):
+                    if view.metaObject().className() in ("QgsAttributeTableView",
+                                                         "QgsFeatureListView"):
+                        view.scrollToTop()
+        except Exception as err:  # len pohodlie – označenie musí prebehnúť aj tak
+            QgsMessageLog.logMessage("Panel Možné biotopy: %s" % err, "MappingFormPS")
+
     def refresh(self):
         try:
+            katalog, biotopy, predmety_all, natura_katalog = _load_katalog()
+            skuev = _skuev(_value(self._dialog, self._feature, "KOD_UEV"))
+            predmety = (None if predmety_all is None
+                        else predmety_all.get(skuev, []) if skuev else [])
             recordid = _value(self._dialog, self._feature, "RECORDID")
+            results, zapisane = [], []
             if recordid is None:
                 html = "<i>Polygón ešte nemá [ID polygónu].</i>"
             else:
-                katalog, biotopy = _load_katalog()
-                druhy = [(_as_int(kod), etaz, nazov) for kod, etaz, nazov
-                         in _children(DRUHY_LAYER, recordid, ("KOD", "etaz", "NAZOV_LAT"))]
+                druhy = [(_as_int(kod), etaz, nazov, fid) for kod, etaz, nazov, fid
+                         in _children(DRUHY_LAYER, recordid, ("KOD", "etaz", "NAZOV_LAT"),
+                                      with_id=True)]
                 zapisane = [b for (b,) in _children(BIOTOPY_LAYER, recordid,
                                                     ("biotop_cislo_new",))]
                 results, missing = score_biotopes(druhy, katalog, biotopy, zapisane)
+                mark_predmety(results, predmety, natura_katalog, biotopy)
                 html = render_html(results, missing, biotopy, len(druhy))
+            self._results = {r["kod"]: r for r in results}
+            html = (render_predmety_html(skuev, predmety, natura_katalog, results,
+                                         biotopy, zapisane) + "<hr>" + html)
         except Exception as err:  # panel nesmie zablokovať formulár
             html = '<span style="color:#c62828">%s</span>' % _html(err)
         try:
