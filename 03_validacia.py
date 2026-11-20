@@ -7,6 +7,8 @@ tblHabBiotopyOpatrenia a tblAktivity podľa pravidiel vo validacia.txt.
 Polygóny s vyplneným [polygon_id_form] sa nekontrolujú – ich údaje sú
 vedené na polygóne, ktorého [RECORDID] je v tomto poli uvedené, a ten sa
 kontroluje samostatne. Počet preskočených polygónov je uvedený v reporte.
+Pri polygóne celom pokrytom biotopom VOD15b (100 %, bez diagnostických
+druhov) sa nekontrolujú druhy v tblHabDruhy ani pokryvnosť etáží [e0]–[e3].
 
 Opravy zapisované do GPKG (pred zápisom sa vytvorí záloha):
   - [KOD_UEV]                 -> nastaví sa na kód územia z parametra
@@ -85,6 +87,9 @@ NON_PROTECTED_CODES = {c.upper() for c in (
     "XX04a", "XX04b", "XX04c", "XX04d", "XX04e", "XX04f",
     "XX05", "XX06", "XX07", "XX08", "LKP"
 )}
+# biotopy bez diagnostických druhov – ak pokrývajú celý polygón (100 %),
+# nekontrolujú sa druhy v tblHabDruhy ani pokryvnosť etáží [e0]–[e3]
+NO_SPECIES_CODES = {c.upper() for c in ("VOD15b",)}
 # Braun-Blanquetova stupnica [POKRYVNOST] od najnižšej (formulár ponúka 1, 2a, 2b, 3)
 POKRYVNOST_ORDER = ["r", "+", "1", "2m", "2a", "2b", "3", "4", "5"]
 
@@ -265,6 +270,25 @@ def load_kod_mapping(path):
             if k2002 not in vals:
                 vals.append(k2002)
     return result
+
+
+def is_no_species_polygon(biotopy_rows):
+    """True, ak biotopy z NO_SPECIES_CODES pokrývajú polygón na 100 %.
+
+    Pokryvnosti záznamov s rovnakým kódom sa sčítajú; nevyplnená alebo
+    nečíselná [biotop_pokryv] sa počíta ako 0.
+    """
+    total = 0.0
+    for b in biotopy_rows:
+        if is_empty(b["biotop_cislo_new"]):
+            continue
+        if b["biotop_cislo_new"].strip().upper() not in NO_SPECIES_CODES:
+            continue
+        try:
+            total += float(b["biotop_pokryv"])
+        except (TypeError, ValueError):
+            pass
+    return total >= 100
 
 
 def resolve_multi_kod(candidates):
@@ -977,13 +1001,17 @@ def main():
             add_error("Neplatný [typ_polygon] (povolené 'A'/'B')",
                       "%s: '%s'" % (name, row["typ_polygon"]))
 
+        # polygón celý pokrytý biotopom bez diagnostických druhov (VOD15b 100 %):
+        # nekontrolujú sa etáže [e0]–[e3] ani druhy v tblHabDruhy
+        no_species = rec is not None and is_no_species_polygon(biotopy_by_rec.get(rec, []))
+
         # e0–e3: rozsah 0–100
         evals = {}
         for i in range(4):
             col = "e%d" % i
             v = row[col]
             evals[i] = v
-            if v is None:
+            if v is None or no_species:
                 continue
             try:
                 fv = float(v)
@@ -994,14 +1022,14 @@ def main():
             if not (0 <= fv <= 100):
                 warnings.append("%s: [%s]=%s je mimo rozsahu 0–100." % (name, col, v))
 
-        if typ == "A" and all(evals[i] is None for i in range(4)):
+        if typ == "A" and not no_species and all(evals[i] is None for i in range(4)):
             add_error("Typ 'A' bez vyplnenej etáže [e0]–[e3]", name)
 
         # eN > 0 -> aspoň jeden druh s etaz='EN' (E0 sa nekontroluje,
         # polygóny typu 'B' tiež nie)
         for i in range(1, 4):
             v = evals[i]
-            if typ == "B" or v is None or num(v) <= 0:
+            if typ == "B" or no_species or v is None or num(v) <= 0:
                 continue
             etaz_kod = "E%d" % i
             have = etaze_by_rec.get(rec, set()) if rec else set()
@@ -1019,7 +1047,7 @@ def main():
                     add_error("Typ 'A' bez záznamu v tblHabBiotopy", name)
                 if rec not in aktivity_recs:
                     add_error("Typ 'A' bez záznamu v tblAktivity", name)
-                if rec not in druhy_recs:
+                if rec not in druhy_recs and not no_species:
                     add_error("Typ 'A' bez záznamu v tblHabDruhy", name)
                 rec_biotopy = biotopy_by_rec.get(rec, [])
                 # biotopy z KBX_EXEMPT_CODES sa v komplexe

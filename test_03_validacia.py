@@ -138,3 +138,19 @@ def test_dedup_opatrenia_text_compared_without_case():
     assert conflicts == []
     (_, keep, drop, fill), = merges
     assert keep["fid"] == 1 and [d["fid"] for d in drop] == [2, 3] and fill == {}
+
+
+def biotop(kod, pokryv):
+    return {"biotop_cislo_new": kod, "biotop_pokryv": pokryv}
+
+
+def test_no_species_polygon_only_when_vod15b_covers_all():
+    nsp = validacia.is_no_species_polygon
+    assert nsp([biotop("VOD15b", 100)])
+    assert nsp([biotop(" vod15b ", "100")])
+    assert nsp([biotop("VOD15b", 60), biotop("VOD15b", 40)])
+    assert not nsp([biotop("VOD15b", 80), biotop("VOD01", 20)])
+    assert not nsp([biotop("VOD15a", 100)])
+    assert not nsp([biotop("VOD15b", None)])
+    assert not nsp([biotop(None, 100)])
+    assert not nsp([])
