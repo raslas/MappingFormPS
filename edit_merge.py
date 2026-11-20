@@ -4,17 +4,21 @@ edit_merge.py – zlúčenie polygónov vrstvy tblHabHlavna v MapovaniePrePS.gpk
 aj so záznamami vo všetkých podriadených tabuľkách.
 
 Použitie:
-    python edit_merge.py <cesta_ku_gpkg> <ID[,ID,...]> [--target ID]
+    python edit_merge.py <cesta_ku_gpkg> <FID[,FID,...]> [--target FID]
 
     <cesta_ku_gpkg>  plná cesta k MapovaniePrePS.gpkg (napr. v priečinku
                      C:\\Users\\RASLAS\\QField\\cloud\\SKUEV####\\)
-    <ID[,ID,...]>    [RECORDID] polygónov (číslo polygónu na mape):
-                       - viac ID oddelených čiarkou -> zlúčia sa uvedené polygóny
-                       - jedno ID -> zlúči sa tento polygón so všetkými, ktoré
+    <FID[,FID,...]>  [fid] polygónov v tblHabHlavna (nie [RECORDID]):
+                       - viac fid oddelených čiarkou -> zlúčia sa uvedené polygóny
+                       - jedno fid -> zlúči sa tento polygón so všetkými, ktoré
                          ho majú v [polygon_id_form] (aj reťazovo: polygón
-                         odkazujúci na polygón, ktorý odkazuje na zadaný)
-    --target ID      ktorý polygón ostane (predvolene ten, na ktorý ostatné
-                     odkazujú cez [polygon_id_form], inak prvý v zozname)
+                         odkazujúci na polygón, ktorý odkazuje na zadaný);
+                         [polygon_id_form] obsahuje [RECORDID]
+    --target FID     fid polygónu, ktorý ostane (predvolene ten, na ktorý
+                     ostatné odkazujú cez [polygon_id_form], inak prvý v zozname)
+
+    Podriadené tabuľky sú naviazané cez [fkRECORDID], preto zlučované polygóny
+    musia mať vyplnené a jedinečné [RECORDID].
 
 Postup:
   1. načíta polygóny skupiny a ich podriadené záznamy (tblHabBiotopy,
@@ -235,11 +239,12 @@ def weighted(pairs):
 # Zlúčenie skupiny záznamov jednej tabuľky
 # ----------------------------------------------------------------------
 
-def merge_records(table, label, cols, rows, areas, polygon_area):
+def merge_records(table, label, cols, rows, areas, polygon_area, fid_of_rec):
     """
     Zlúči záznamy `rows` (ten istý objekt v rôznych polygónoch) do jedného.
       areas         {fid záznamu: plocha polygónu, z ktorého pochádza}
       polygon_area  celková plocha výsledného polygónu (váha chýbajúcich = 0)
+      fid_of_rec    {RECORDID: fid polygónu} – na popis zdroja hodnoty
     Vráti (ponechaný riadok, {stĺpec: nová hodnota}, [zmazané riadky],
            [popisy konfliktov]).
     """
@@ -259,8 +264,9 @@ def merge_records(table, label, cols, rows, areas, polygon_area):
     conflicts = []
 
     def sources(rs):
-        return "polygón(y) %s" % ", ".join(
-            show(r["fkRECORDID"]) if "fkRECORDID" in r else "fid=%s" % r["fid"] for r in rs)
+        return ", ".join(
+            "polygón fid=%s" % fid_of_rec.get(int(r["fkRECORDID"]), "?")
+            if r.get("fkRECORDID") is not None else "záznam fid=%s" % r["fid"] for r in rs)
 
     for c in data_cols:
         values = {}
@@ -326,7 +332,7 @@ def parse_args(argv):
     if "--target" in args:
         i = args.index("--target")
         if i + 1 >= len(args) or not args[i + 1].isdigit():
-            sys.exit("--target vyžaduje číslo RECORDID.")
+            sys.exit("--target vyžaduje fid polygónu.")
         target = int(args[i + 1])
         del args[i:i + 2]
     if len(args) != 2:
@@ -340,31 +346,44 @@ def parse_args(argv):
         if not part:
             continue
         if not part.isdigit():
-            sys.exit("Neplatné ID polygónu '%s' – očakávam celé číslo (RECORDID)." % part)
+            sys.exit("Neplatné fid polygónu '%s' – očakávam celé číslo." % part)
         if int(part) not in ids:
             ids.append(int(part))
     if not ids:
-        sys.exit("Nezadané žiadne ID polygónu.")
+        sys.exit("Nezadané žiadne fid polygónu.")
     return gpkg, ids, target
 
 
 def main():
-    gpkg, ids, target_id = parse_args(sys.argv)
+    gpkg, fids, target_fid = parse_args(sys.argv)
 
     ds = ogr.Open(gpkg, 0)
     if ds is None:
         sys.exit("GPKG sa nedá otvoriť: %s" % gpkg)
     hl_cols, hlavna = read_rows(ds, HLAVNA)
+    by_fid = {r["fid"]: r for r in hlavna}
     by_rec = {}
     for r in hlavna:
         if r["RECORDID"] is not None:
             by_rec.setdefault(int(r["RECORDID"]), []).append(r)
     dups = [k for k, v in by_rec.items() if len(v) > 1]
 
-    missing = [i for i in ids if i not in by_rec]
+    # ---- zadané fid -> RECORDID (podriadené tabuľky sú naviazané cez [fkRECORDID]) ----
+    missing = [i for i in fids + ([target_fid] if target_fid is not None else [])
+               if i not in by_fid]
     if missing:
-        sys.exit("Polygón(y) RECORDID=%s v tblHabHlavna neexistujú."
+        sys.exit("Polygón(y) fid=%s v tblHabHlavna neexistujú."
                  % ", ".join(str(i) for i in missing))
+    no_rec = [i for i in fids if by_fid[i]["RECORDID"] is None]
+    if no_rec:
+        sys.exit("Polygón(y) fid=%s nemajú vyplnené [RECORDID] – najprv doplniť."
+                 % ", ".join(str(i) for i in no_rec))
+    bad = [i for i in fids if int(by_fid[i]["RECORDID"]) in dups]
+    if bad:
+        sys.exit("Polygón(y) fid=%s majú [RECORDID], ktoré nie je jedinečné "
+                 "(viac polygónov) – najprv opraviť (napr. edit_changeID.py)."
+                 % ", ".join("%s (RECORDID=%s)" % (i, show(by_fid[i]["RECORDID"])) for i in bad))
+    ids = [int(by_fid[i]["RECORDID"]) for i in fids]
 
     # ---- výber skupiny ----
     if len(ids) == 1:
@@ -381,30 +400,39 @@ def main():
                     queue.append(int(r["RECORDID"]))
         if len(group_ids) == 1:
             own = by_rec.get(root, [{}])[0].get("polygon_id_form")
-            hint = (" Polygón %s sám odkazuje na polygón %s – zadaj ten." % (root, show(own))
-                    if own is not None else "")
-            sys.exit("Na polygón RECORDID=%s neodkazuje cez [polygon_id_form] žiadny "
-                     "iný polygón – nie je čo zlúčiť.%s" % (root, hint))
+            own_rows = by_rec.get(int(own), []) if own is not None else []
+            hint = (" Polygón fid=%s sám odkazuje na polygón RECORDID=%s%s – zadaj ten." % (
+                fids[0], show(own),
+                " (fid=%s)" % ", ".join(str(r["fid"]) for r in own_rows) if own_rows else "")
+                if own is not None else "")
+            sys.exit("Na polygón fid=%s (RECORDID=%s) neodkazuje cez [polygon_id_form] "
+                     "žiadny iný polygón – nie je čo zlúčiť.%s" % (fids[0], root, hint))
     else:
         group_ids = ids
 
     bad = [i for i in group_ids if i in dups]
     if bad:
-        sys.exit("RECORDID=%s nie je jedinečné (viac polygónov) – najprv opraviť."
-                 % ", ".join(str(i) for i in bad))
+        sys.exit("RECORDID=%s nie je jedinečné (polygóny fid=%s) – najprv opraviť." % (
+            ", ".join(str(i) for i in bad),
+            ", ".join(str(r["fid"]) for i in bad for r in by_rec[i])))
     group = [by_rec[i][0] for i in group_ids]
+    fid_of_rec = {int(r["RECORDID"]): r["fid"] for r in group}
 
     # ---- výber ponechaného polygónu ----
-    if target_id is None:
+    if target_fid is None:
         referenced = [i for i in group_ids
                       if any(r["polygon_id_form"] is not None
                              and int(r["polygon_id_form"]) == i for r in group)]
         target_id = referenced[0] if referenced else group_ids[0]
-    if target_id not in group_ids:
-        sys.exit("--target %s nie je v zlučovanej skupine." % target_id)
+    else:
+        if target_fid not in fid_of_rec.values():
+            sys.exit("--target fid=%s nie je v zlučovanej skupine (fid=%s)." % (
+                target_fid, ", ".join(str(r["fid"]) for r in group)))
+        target_id = int(by_fid[target_fid]["RECORDID"])
     target = by_rec[target_id][0]
     others = [r for r in group if int(r["RECORDID"]) != target_id]
     other_ids = [int(r["RECORDID"]) for r in others]
+    other_fids = [r["fid"] for r in others]
 
     def area_of(r):
         return r["geom"].GetArea() if r["geom"] is not None else 0.0
@@ -412,13 +440,13 @@ def main():
     areas_by_rec = {int(r["RECORDID"]): area_of(r) for r in group}
 
     print("GPKG: %s" % gpkg)
-    print("Zlučované polygóny (RECORDID): %s" % ", ".join(str(i) for i in group_ids))
-    print("Ostáva polygón RECORDID=%s (fid=%s), zmažú sa: %s"
-          % (target_id, target["fid"], ", ".join(str(i) for i in other_ids)))
+    print("Zlučované polygóny (fid): %s" % ", ".join(str(r["fid"]) for r in group))
+    print("Ostáva polygón fid=%s (RECORDID=%s), zmažú sa fid: %s"
+          % (target["fid"], target_id, ", ".join(str(i) for i in other_fids)))
     for r in group:
-        print("  RECORDID=%-5s fid=%-5s plocha=%9.0f m²  typ=%s  polygon_id_form=%s  "
+        print("  fid=%-5s RECORDID=%-5s plocha=%9.0f m²  typ=%s  polygon_id_form=%s  "
               "podlaorta=%s  datum=%s" % (
-                  r["RECORDID"], r["fid"], area_of(r), show(r["typ_polygon"]),
+                  r["fid"], r["RECORDID"], area_of(r), show(r["typ_polygon"]),
                   show(r["polygon_id_form"]), show(r["podlaorta"]), show(r["datum"])))
 
     # ---- geometria ----
@@ -447,7 +475,7 @@ def main():
         values = {}
         for r in group:
             if not is_empty(r[c]):
-                values.setdefault(norm(r[c]), (r[c], []))[1].append(int(r["RECORDID"]))
+                values.setdefault(norm(r[c]), (r[c], []))[1].append(r["fid"])
         if not values:
             continue
         if len(values) == 1:
@@ -455,15 +483,15 @@ def main():
             if norm(v) != norm(target[c]):
                 hl_updates[c] = v
             continue
-        choices = [(v, "polygón(y) %s" % ", ".join(str(i) for i in recs))
-                   for v, recs in values.values()]
+        choices = [(v, "polygón(y) fid=%s" % ", ".join(str(i) for i in pfids))
+                   for v, pfids in values.values()]
         # hodnota ponechaného polygónu ako prvá (predvolená)
         choices.sort(key=lambda x: norm(x[0]) != norm(target[c]))
         if c == "poznamka":
             joined = " | ".join(v for v, _ in choices)
             choices.append((joined, "spojené poznámky"))
         numeric = all(isinstance(norm(v), (int, float)) for v, _ in choices)
-        value = ask_choice("%s RECORDID=%s: [%s]" % (HLAVNA, target_id, c),
+        value = ask_choice("%s fid=%s: [%s]" % (HLAVNA, target["fid"], c),
                            choices, numeric=numeric)
         conflicts.append("%s [%s]: %s -> %s" % (
             HLAVNA, c, " / ".join(show(v) for v, _ in choices), show(value)))
@@ -507,7 +535,7 @@ def main():
                 continue
             keep, upd, drop, conf = merge_records(
                 table, label_fn(rs[0]), cols, rs,
-                {r["fid"]: child_area(r) for r in rs}, new_area)
+                {r["fid"]: child_area(r) for r in rs}, new_area, fid_of_rec)
             if int(keep["fkRECORDID"]) != target_id:
                 plan[table]["move"].append(keep)
             if upd:
@@ -597,7 +625,7 @@ def main():
                      if o["fkHabBiotopyID"] in bio_by_id else 0.0 for o in rs}
             keep, upd, drop, conf = merge_records(
                 OPATRENIA, "opatrenie %s biotopu id=%s" % (code, parent), op_cols, rs,
-                areas, new_area)
+                areas, new_area, fid_of_rec)
             if keep["fid"] in new_parent:
                 upd["fkHabBiotopyID"] = parent
             if upd:
@@ -608,10 +636,11 @@ def main():
 
     # ---- plán ----
     print("\n================ PLÁN ZLÚČENIA ================")
-    print("%s RECORDID=%s: nová geometria (%s, %.0f m²), zmeny: %s" % (
-        HLAVNA, target_id, "viac častí" if multipart else "1 časť", new_area,
+    print("%s fid=%s (RECORDID=%s): nová geometria (%s, %.0f m²), zmeny: %s" % (
+        HLAVNA, target["fid"], target_id, "viac častí" if multipart else "1 časť", new_area,
         ", ".join("[%s]=%s" % (c, show(v)) for c, v in hl_updates.items())))
-    print("%s: zmazať polygóny RECORDID=%s" % (HLAVNA, ", ".join(str(i) for i in other_ids)))
+    print("%s: zmazať polygóny fid=%s (RECORDID=%s)" % (
+        HLAVNA, ", ".join(str(i) for i in other_fids), ", ".join(str(i) for i in other_ids)))
     if repoint:
         print("%s: polygóny RECORDID=%s mimo skupiny budú odkazovať [polygon_id_form]=%s"
               % (HLAVNA, ", ".join(str(i) for i in repoint), target_id))
@@ -694,8 +723,8 @@ def main():
     if left or orphans:
         print("UPOZORNENIE: po zlúčení ostali záznamy – polygóny: %d, osirelé: %s"
               % (len(left), ", ".join(orphans) or "-"))
-    print("HOTOVO: polygóny %s zlúčené do RECORDID=%s."
-          % (", ".join(str(i) for i in group_ids), target_id))
+    print("HOTOVO: polygóny fid=%s zlúčené do fid=%s (RECORDID=%s)."
+          % (", ".join(str(r["fid"]) for r in group), target["fid"], target_id))
 
 
 if __name__ == "__main__":
