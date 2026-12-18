@@ -66,7 +66,15 @@ Prepojené formuláre ([polygon_id_form]): polygón sa uloží so svojimi vlastn
 údajmi a s odkazom na zdrojový polygón (rovnaké pravidlo ako v 06 – hľadá sa
 podľa [RECORDID], záložne podľa [polygon_id], reťazenie sa sleduje až po
 koncový zdroj s ochranou proti cyklu). Web pri takom polygóne zobrazí údaje
-zdrojového formulára a označí ich.
+zdrojového formulára a označí ich. Pravidlá sú rovnaké ako v 05/06:
+  - údaje formulára zo zdroja (prázdne -> vlastné), okrem poznámky: vyplnená
+    vlastná [poznamka] sa neprepisuje (polygon.poznamka_vlastna = 1, úprava
+    z webu ide do vlastného riadku)
+  - biotopy (+ opatrenia) a aktivity zo zdroja; ak zdroj žiadne nemá, vlastné
+  - druhy sa zlučujú: vlastné druhy polygónu (charakteristicky = 'origin') +
+    druhy zdroja, ktoré medzi vlastnými nie sú (rovnaký KOD/NAZOV_LAT a etáž)
+Riadky biotop, druh a aktivita majú [gpkg_recordid] = [fkRECORDID] v GPKG, teda
+polygón, ktorému riadok naozaj patrí (web podľa neho eviduje zmeny).
 
 Fotky: polygón sa berie z najnovšej tabuľky SKUEV####_FotoTable_*.txt
 (04_validacia_foto.py) – rovnako ako v 06_naplnenie_access.py. Obrázok, ktorý
@@ -178,6 +186,8 @@ CREATE TABLE IF NOT EXISTS polygon (
     p                   INTEGER,
     plocha_m2           REAL,
     poznamka            TEXT,
+    poznamka_vlastna    INTEGER,   -- 1 = [poznamka] z vlastného riadku (úprava ide
+                                   --     sem), 0 = prevzatá zo zdroja
     e0 INTEGER, e1 INTEGER, e2 INTEGER, e3 INTEGER,
     e1_invaz INTEGER, e2_invaz INTEGER, e3_invaz INTEGER,
     polygon_id_form     INTEGER,
@@ -201,6 +211,7 @@ CREATE TABLE IF NOT EXISTS biotop (
     manazment   TEXT,
     vyhliadky   TEXT,
     gpkg_fid    INTEGER,   -- [fid] v tblHabBiotopy (úpravy z webu)
+    gpkg_recordid INTEGER, -- [fkRECORDID] v GPKG = polygón, ktorému riadok patrí
     -- pôvodné percentá (zdroj textov kvalita/manazment/vyhliadky – úpravy z webu)
     kvalita_biotopu_good INTEGER, kvalita_biotopu_bad INTEGER,
     kvalita_biotopu_unsiut INTEGER,
@@ -227,8 +238,9 @@ CREATE TABLE IF NOT EXISTS druh (
     etaz              TEXT,
     pokryvnost_perc   INTEGER,
     kod_kb            TEXT,
-    charakteristicky  TEXT,
-    gpkg_fid          INTEGER    -- [fid] v tblHabDruhy
+    charakteristicky  TEXT,      -- 'origin' = vlastný druh prepojeného polygónu
+    gpkg_fid          INTEGER,   -- [fid] v tblHabDruhy
+    gpkg_recordid     INTEGER    -- [fkRECORDID] v GPKG (vlastník riadku)
 );
 CREATE TABLE IF NOT EXISTS aktivita (
     id           INTEGER PRIMARY KEY,
@@ -238,7 +250,8 @@ CREATE TABLE IF NOT EXISTS aktivita (
     intenzita    TEXT,
     perc_plochy  INTEGER,
     vplyv        TEXT,
-    gpkg_fid     INTEGER    -- [fid] v tblAktivity
+    gpkg_fid     INTEGER,   -- [fid] v tblAktivity
+    gpkg_recordid INTEGER   -- [fkRECORDID] v GPKG (vlastník riadku)
 );
 CREATE TABLE IF NOT EXISTS foto (
     id           INTEGER PRIMARY KEY,
@@ -336,6 +349,17 @@ def geom_from_blob(blob):
 
 def is_empty(v):
     return v is None or (isinstance(v, str) and not v.strip())
+
+
+ORIGIN = "origin"  # druh.charakteristicky vlastných druhov prepojeného polygónu
+
+
+def druh_key(d):
+    """Kľúč na zlúčenie druhov: (KOD, inak NAZOV_LAT; etáž) – ako v 06."""
+    kod = d["KOD"]
+    taxon = (str(kod).strip() if kod is not None
+             else (d["NAZOV_LAT"] or "").strip().lower())
+    return taxon, (d["etaz"] or "").strip().upper()
 
 
 def clean(v):
@@ -934,7 +958,13 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
             return clean(value if not is_empty(value) else r[column])
 
         # biotopy zoradené podľa pokryvu zostupne (ako v 05_export_shapefile)
-        biotopy = sorted(biotopy_by_rec.get(src_rec) or [],
+        linked = own_rec != src_rec
+
+        def z_formulara_riadky(index):
+            """Riadky zo zdroja; ak zdroj žiadne nemá, vlastné (ako 05/06)."""
+            return (index.get(src_rec) if linked else None) or index.get(own_rec) or []
+
+        biotopy = sorted(z_formulara_riadky(biotopy_by_rec),
                          key=lambda b: (-(b["biotop_pokryv"] or 0), b["id"] or 0))
         biotopy_rows = []
         for poradie, b in enumerate(biotopy, start=1):
@@ -951,6 +981,7 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
                 "manazment": percenta(b, MANAZMENT),
                 "vyhliadky": percenta(b, VYHLIADKY),
                 "gpkg_fid": b["fid"],
+                "gpkg_recordid": b["fkRECORDID"],
                 "percenta": {c: b[c] for c, _ in KVALITA + MANAZMENT + VYHLIADKY},
                 "opatrenia": [{
                     "kod": clean(o["kod_opatrenia"]),
@@ -965,6 +996,15 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
                       "" if b["pokryv"] is None else " %g %%" % b["pokryv"])
             for b in biotopy_rows) or None
 
+        # druhy: pri prepojenom polygóne zlúčené – vlastné druhy (označené
+        # charakteristicky='origin', ako [is_characetristic] v 06) + druhy
+        # zdroja, ktoré medzi vlastnými ešte nie sú (rovnaký KOD/NAZOV_LAT a etáž)
+        own_druhy = (druhy_by_rec.get(own_rec) or []) if linked else []
+        druhy = [(d, ORIGIN) for d in own_druhy]
+        own_keys = {druh_key(d) for d in own_druhy}
+        druhy += [(d, clean(d["is_characetristic"]))
+                  for d in druhy_by_rec.get(src_rec) or []
+                  if druh_key(d) not in own_keys]
         druhy_rows = [{
             "kod": d["KOD"],
             "nazov_lat": clean(d["NAZOV_LAT"]),
@@ -973,10 +1013,11 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
             "etaz": clean(d["etaz"]),
             "pokryvnost_perc": d["pokryvnost_perc"],
             "kod_kb": clean(d["kod_kbx"]),
-            "charakteristicky": clean(d["is_characetristic"]),
+            "charakteristicky": charakt,
             "gpkg_fid": d["fid"],
-        } for d in sorted(druhy_by_rec.get(src_rec) or [],
-                          key=lambda x: (x["etaz"] or "", x["NAZOV_LAT"] or ""))]
+            "gpkg_recordid": d["fkRECORDID"],
+        } for d, charakt in sorted(
+            druhy, key=lambda x: (x[0]["etaz"] or "", x[0]["NAZOV_LAT"] or ""))]
 
         aktivity_rows = [{
             "kod": clean(a["Aktivita"]),
@@ -985,7 +1026,8 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
             "perc_plochy": a["Perc_Plochy"],
             "vplyv": clean(a["Vplyv"]),
             "gpkg_fid": a["fid"],
-        } for a in aktivity_by_rec.get(src_rec) or []]
+            "gpkg_recordid": a["fkRECORDID"],
+        } for a in z_formulara_riadky(aktivity_by_rec)]
 
         polygons.append({
             "fid": r["fid"],
@@ -1002,7 +1044,10 @@ def read_site(skuev, folder, warnings, s_fotkami=True):
             "datum": z_formulara("datum"),
             "hlavny_mapovatel": z_formulara("hlavny_mapovatel"),
             "druhy_mapovatel": z_formulara("druhy_mapovatel"),
-            "poznamka": z_formulara("poznamka"),
+            # vlastná poznámka sa neprepisuje; prázdna -> poznámka zdroja (ako 05/06)
+            "poznamka": clean(r["poznamka"] if not is_empty(r["poznamka"])
+                              else src["poznamka"]),
+            "poznamka_vlastna": int(not linked or not is_empty(r["poznamka"])),
             "e0": z_formulara("e0"), "e1": z_formulara("e1"),
             "e2": z_formulara("e2"), "e3": z_formulara("e3"),
             "e1_invaz": z_formulara("E1_invaz"),
@@ -1125,13 +1170,14 @@ def write_site(con, site, polygons):
         cur = con.execute(
             "INSERT INTO polygon (skuev, fid, recordid, polygon_id, typ_polygon, "
             "podlaorta, lokalita, datum, hlavny_mapovatel, druhy_mapovatel, p, "
-            "plocha_m2, poznamka, e0, e1, e2, e3, e1_invaz, e2_invaz, e3_invaz, "
-            "polygon_id_form, zdroj_polygon_id, biotopy_suhrn, lat, lng, "
-            "lat_min, lat_max, lng_min, lng_max, prstence) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "plocha_m2, poznamka, poznamka_vlastna, e0, e1, e2, e3, e1_invaz, "
+            "e2_invaz, e3_invaz, polygon_id_form, zdroj_polygon_id, biotopy_suhrn, "
+            "lat, lng, lat_min, lat_max, lng_min, lng_max, prstence) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (site["kod"], p["fid"], p["recordid"], p["polygon_id"], p["typ_polygon"],
              p["podlaorta"], p["lokalita"], p["datum"], p["hlavny_mapovatel"],
              p["druhy_mapovatel"], p["p"], p["plocha_m2"], p["poznamka"],
+             p["poznamka_vlastna"],
              p["e0"], p["e1"], p["e2"], p["e3"], p["e1_invaz"], p["e2_invaz"],
              p["e3_invaz"], p["polygon_id_form"], p["zdroj_polygon_id"],
              p["biotopy_suhrn"], p["lat"], p["lng"], p["lat_min"], p["lat_max"],
@@ -1144,11 +1190,11 @@ def write_site(con, site, polygons):
             bcur = con.execute(
                 "INSERT INTO biotop (polygon_fk, poradie, kod2002, nazov2002, "
                 "kod2023, nazov2023, pokryv, kvalita, manazment, vyhliadky, "
-                "gpkg_fid, %s) VALUES (%s)"
-                % (", ".join(perc_cols), ",".join("?" * (11 + len(perc_cols)))),
+                "gpkg_fid, gpkg_recordid, %s) VALUES (%s)"
+                % (", ".join(perc_cols), ",".join("?" * (12 + len(perc_cols)))),
                 [pfk, b["poradie"], b["kod2002"], b["nazov2002"], b["kod2023"],
                  b["nazov2023"], b["pokryv"], b["kvalita"], b["manazment"],
-                 b["vyhliadky"], b["gpkg_fid"]]
+                 b["vyhliadky"], b["gpkg_fid"], b["gpkg_recordid"]]
                 + [b["percenta"][c] for c in perc_cols])
             counts["biotop"] += 1
             for o in b["opatrenia"]:
@@ -1162,19 +1208,20 @@ def write_site(con, site, polygons):
         for d in p["druhy"]:
             con.execute(
                 "INSERT INTO druh (polygon_fk, kod, nazov_lat, taxon, pokryvnost, "
-                "etaz, pokryvnost_perc, kod_kb, charakteristicky, gpkg_fid) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "etaz, pokryvnost_perc, kod_kb, charakteristicky, gpkg_fid, "
+                "gpkg_recordid) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (pfk, d["kod"], d["nazov_lat"], d["taxon"], d["pokryvnost"],
                  d["etaz"], d["pokryvnost_perc"], d["kod_kb"], d["charakteristicky"],
-                 d["gpkg_fid"]))
+                 d["gpkg_fid"], d["gpkg_recordid"]))
             counts["druh"] += 1
 
         for a in p["aktivity"]:
             con.execute(
                 "INSERT INTO aktivita (polygon_fk, kod, nazov, intenzita, "
-                "perc_plochy, vplyv, gpkg_fid) VALUES (?,?,?,?,?,?,?)",
+                "perc_plochy, vplyv, gpkg_fid, gpkg_recordid) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (pfk, a["kod"], a["nazov"], a["intenzita"], a["perc_plochy"],
-                 a["vplyv"], a["gpkg_fid"]))
+                 a["vplyv"], a["gpkg_fid"], a["gpkg_recordid"]))
             counts["aktivita"] += 1
 
         counts["foto"] += insert_fotky(con, site["kod"], pfk, p["fotky"])

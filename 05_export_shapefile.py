@@ -36,6 +36,8 @@ Prepojené formuláre ([polygon_id_form]):
   (Biotop, Biotop_new, Biotop_p, kvalita, biotopy) z jeho tblHabBiotopy.
   Zdrojový polygón sa exportuje aj sám za seba, nič sa nevynecháva.
   Ak je hodnota zdroja prázdna, ponechá sa vlastná hodnota riadku.
+  Výnimka: poznámka (poznamky) – vyplnená vlastná [poznamka] sa neprepisuje,
+  zo zdroja sa berie len vtedy, keď je vlastná prázdna (ako v 06).
   Odkaz sa hľadá podľa [RECORDID] (jedinečný); ak sa nenájde, skúsi sa ešte
   [polygon_id] (nie je jedinečné) a zapíše sa upozornenie. Reťazené odkazy sa
   sledujú až po koncový zdroj, s ochranou proti cyklu.
@@ -398,8 +400,10 @@ def export_site(skuev, mappers, site_mappers):
             feat.SetField("mapovatel", str(pick(src, r, "hlavny_mapovatel")))
         if not is_empty(pick(src, r, "datum")):
             feat.SetField("datum", str(pick(src, r, "datum")))
-        if not is_empty(pick(src, r, "poznamka")):
-            feat.SetField("poznamky", str(pick(src, r, "poznamka"))[:254])
+        # vlastná poznámka sa neprepisuje; prázdna -> poznámka zdroja
+        poznamka = pick(r, src, "poznamka")
+        if not is_empty(poznamka):
+            feat.SetField("poznamky", str(poznamka)[:254])
         if not is_empty(r["polygon_id_form"]):
             try:
                 feat.SetField("pid_form", int(str(r["polygon_id_form"]).strip()))

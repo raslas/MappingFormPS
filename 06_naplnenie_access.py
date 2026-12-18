@@ -37,13 +37,24 @@ Mapovanie stĺpcov tblHabHlavna (GPKG -> Access):
     e0–e3, E1_invaz–E3_invaz) sa kopírujú priamo.
 
 Prepojené formuláre ([polygon_id_form]):
-  Údaje prepojeného polygónu sa NEKOPÍRUJÚ. Každý polygón sa vloží len so
-  svojimi vlastnými údajmi a s odkazom na formulár, do ktorého boli jeho údaje
-  zapísané:
+  Údaje polygónu s vyplneným [polygon_id_form] boli zapísané do formulára iného
+  (zdrojového) polygónu. Pri exporte sa preberajú zo zdroja – rovnaké pravidlo
+  ako 05_export_shapefile.py (EXPORT_SPEC.md):
+    vlastné         RECORDID / gis_id_origin, geometria (wktgeom, x/y_karto),
+                    plocha, fotky; poznamka, ak je vyplnená (inak zo zdroja)
+    zo zdroja       lokalita, datum/rok, hlavny/druhy_mapovatel,
+                    e0–e3, E1_invaz–E3_invaz, KOD_UEV a typ_polygon (aj keď sa
+                    líši od vlastného – platí zdrojový, zapíše sa upozornenie);
+                    prázdna hodnota zdroja -> vlastná hodnota
+    tblHabBiotopy (+ opatrenia), tblAktivity
+                    kópie riadkov zdroja; ak zdroj žiadne nemá, vlastné
+    tblHabDruhy     ZLÚČENÉ: vlastné druhy polygónu + kópie druhov zdroja.
+                    Vlastné druhy majú [is_characetristic] = 'origin'; druh
+                    zdroja s rovnakým KOD (príp. NAZOV_LAT) a etážou ako vlastný
+                    sa nepridá (vlastný má prednosť).
     polygon_id_form -> zložené RECORDID zdrojového polygónu, teda
                        "SKUEV####_N_XX_YYY", aby sa dalo v Accesse spojiť
                        s tblHabHlavna.RECORDID (nie surové číslo z GPKG)
-    typ_polygon     -> typ_polygon, 'A' / 'B' daného polygónu
   Zdroj sa hľadá podľa [RECORDID] = [polygon_id_form]; ak sa nenájde, skúsi sa
   [polygon_id] a zapíše sa upozornenie (reťazené odkazy sa sledujú až po koncový
   zdroj, s ochranou proti cyklu).
@@ -142,6 +153,23 @@ def geom_from_blob(blob):
 def is_empty(v):
     """None alebo prázdny/whitespace text."""
     return v is None or (isinstance(v, str) and not v.strip())
+
+
+def pick(src, own, col):
+    """Hodnota zo zdrojového riadku; ak je prázdna, vlastná hodnota riadku."""
+    v = src[col]
+    return own[col] if is_empty(v) else v
+
+
+ORIGIN = "origin"  # [is_characetristic] vlastných druhov prepojeného polygónu
+
+
+def druh_key(d):
+    """Kľúč na zlúčenie druhov: (KOD, inak NAZOV_LAT; etáž)."""
+    kod = d["KOD"]
+    taxon = (str(kod).strip() if kod is not None
+             else (d["NAZOV_LAT"] or "").strip().lower())
+    return taxon, (d["etaz"] or "").strip().upper()
 
 
 def parse_date(value):
@@ -366,13 +394,19 @@ def main():
     pid_map = {}      # str(polygon_id) -> zložené RECORDID (staršie FotoTable)
     pid_dupes = set()
 
+    # zdrojový riadok formulára pre každý polygón (raz – source_row zapisuje
+    # upozornenia); samostatný polygón = on sám
+    src_by_fid = {r["fid"]: source_row(r) for r in hlavna}
+
     # 1. prechod: zložené RECORDID pre každý polygón (potrebné aj pre odkaz
     #    [polygon_id_form], ktorý môže smerovať na neskorší riadok)
     for r in hlavna:
         recid = r["RECORDID"]
-        mid = mappers.get((r["hlavny_mapovatel"] or "").strip())
-        if r["hlavny_mapovatel"] and mid is None:
-            unmatched_mappers.add(r["hlavny_mapovatel"])
+        # mapovateľ ako v exportovanom riadku (pri prepojenom zo zdroja)
+        mapper = pick(src_by_fid[r["fid"]], r, "hlavny_mapovatel")
+        mid = mappers.get((mapper or "").strip())
+        if mapper and mid is None:
+            unmatched_mappers.add(mapper)
         xx = "%02d" % mid if mid is not None else "00"
         gid = "%s_N_%s_%03d" % (skuev, xx, recid) if recid is not None else None
         gid_by_fid[r["fid"]] = gid
@@ -388,14 +422,19 @@ def main():
                 pid_map[key] = gid
         rec_map[str(recid)] = gid
 
-    # 2. prechod: riadky tblHabHlavna – každý polygón s VLASTNÝMI údajmi,
-    #    prepojenie na iný formulár len ako odkaz v [polygon_id_form]
+    # 2. prechod: riadky tblHabHlavna – geometria, plocha a RECORDID vlastné,
+    #    údaje formulára pri prepojenom polygóne zo zdroja (prázdne -> vlastné)
     n_linked = 0
     hlavna_rows = []
     for r in hlavna:
         gid = gid_by_fid.get(r["fid"])
         if gid is None:
             continue
+        src = src_by_fid[r["fid"]]
+        linked = src["fid"] != r["fid"]
+
+        def val(col):
+            return pick(src, r, col)
 
         geom = geom_from_blob(r["geom"])
         cx = cy = wkt = None
@@ -404,36 +443,46 @@ def main():
             cx, cy = c.x, c.y
             wkt = geom.wkt
         plocha = None if r["p"] is None else str(r["p"])
-        d, rok = parse_date(r["datum"])
+        d, rok = parse_date(val("datum"))
 
         # [polygon_id_form] = zložené RECORDID zdrojového polygónu, aby sa dalo
         # v Accesse spojiť s tblHabHlavna.RECORDID
         form_gid = None
-        if not is_empty(r["polygon_id_form"]):
-            src = source_row(r)
-            if src["fid"] != r["fid"]:
-                n_linked += 1
-                form_gid = gid_by_fid.get(src["fid"])
-                if form_gid is None:
-                    warnings.append(
-                        "%s: zdrojový polygón %s nemá [RECORDID] – "
-                        "[polygon_id_form] ostane prázdne."
-                        % (polyname(r), polyname(src)))
+        if linked:
+            n_linked += 1
+            form_gid = gid_by_fid.get(src["fid"])
+            if form_gid is None:
+                warnings.append(
+                    "%s: zdrojový polygón %s nemá [RECORDID] – "
+                    "[polygon_id_form] ostane prázdne."
+                    % (polyname(r), polyname(src)))
+            if (not is_empty(r["typ_polygon"]) and not is_empty(src["typ_polygon"])
+                    and str(r["typ_polygon"]).strip()
+                    != str(src["typ_polygon"]).strip()):
+                warnings.append(
+                    "%s: [typ_polygon]='%s' sa líši od zdroja %s ('%s') – "
+                    "použitý zdrojový typ."
+                    % (polyname(r), r["typ_polygon"], polyname(src),
+                       src["typ_polygon"]))
 
+        typ_polygon = val("typ_polygon")
         hlavna_rows.append((
-            gid, r["KOD_UEV"], plocha, d, rok,
-            r["lokalita"], cx, cy, gid, "P",
-            r["hlavny_mapovatel"], r["druhy_mapovatel"], r["poznamka"],
-            r["e0"], r["e1"], r["e2"], r["e3"],
-            r["E1_invaz"], r["E2_invaz"], r["E3_invaz"], wkt,
+            gid, val("KOD_UEV"), plocha, d, rok,
+            val("lokalita"), cx, cy, gid, "P",
+            val("hlavny_mapovatel"), val("druhy_mapovatel"),
+            # vlastná poznámka sa neprepisuje; prázdna -> poznámka zdroja
+            pick(r, src, "poznamka"),
+            val("e0"), val("e1"), val("e2"), val("e3"),
+            val("E1_invaz"), val("E2_invaz"), val("E3_invaz"), wkt,
             form_gid,
-            None if is_empty(r["typ_polygon"]) else str(r["typ_polygon"]).strip()[:1]))
+            None if is_empty(typ_polygon) else str(typ_polygon).strip()[:1]))
     counts["tblHabHlavna"] = insert_rows(acc, "tblHabHlavna", hlavna_cols,
                                          hlavna_rows, errors)
 
     # ---------- podriadené tabuľky ----------
-    # Každý polygón dostane len svoje VLASTNÉ riadky – údaje prepojeného
-    # formulára sa nekopírujú, prepojenie je zaznamenané v [polygon_id_form].
+    # Samostatný polygón dostane svoje riadky. Prepojený polygón dostane kópie
+    # riadkov zdroja (biotopy/opatrenia, aktivity – ak zdroj žiadne nemá, vlastné)
+    # a pri druhoch zlúčenie vlastných (is_characetristic='origin') a zdrojových.
     def index_by_rec(table):
         idx = {}
         for row in con.execute("SELECT * FROM %s" % table):
@@ -499,19 +548,40 @@ def main():
 
     druhy_rows, biotopy_rows, opat_rows, akt_rows = [], [], [], []
     next_biotop_id = 1
+    n_origin = 0  # vlastné druhy prepojených polygónov ('origin')
 
     for r in hlavna:
         gid = gid_by_fid.get(r["fid"])
         if gid is None:
             continue  # bez RECORDID nie je rodič, na ktorý by sa deti viazali
         own_rec = None if is_empty(r["RECORDID"]) else str(r["RECORDID"]).strip()
+        src = src_by_fid[r["fid"]]
+        linked = src["fid"] != r["fid"]
+        src_rec = (None if is_empty(src["RECORDID"])
+                   else str(src["RECORDID"]).strip())
 
-        for d in druhy_by_rec.get(own_rec) or []:
+        # druhy: vlastné (pri prepojenom označené 'origin') + zdrojové, ktoré
+        # medzi vlastnými ešte nie sú
+        own_druhy = druhy_by_rec.get(own_rec) or []
+        druhy = [(d, ORIGIN if linked else d["is_characetristic"])
+                 for d in own_druhy]
+        if linked:
+            own_keys = {druh_key(d) for d in own_druhy}
+            druhy += [(d, d["is_characetristic"])
+                      for d in druhy_by_rec.get(src_rec) or []
+                      if druh_key(d) not in own_keys]
+            n_origin += len(own_druhy)
+        for d, charakt in druhy:
             druhy_rows.append((
                 gid, d["KOD"], d["NAZOV_LAT"], d["POKRYVNOST"], d["etaz"],
-                d["is_characetristic"], d["pokryvnost_perc"], d["kod_kbx"]))
+                charakt, d["pokryvnost_perc"], d["kod_kbx"]))
 
-        for b in biotopy_by_rec.get(own_rec) or []:
+        # biotopy a aktivity: zo zdroja, ak zdroj žiadne nemá, vlastné
+        def from_form(index):
+            rows = (index.get(src_rec) or []) if linked else []
+            return rows or index.get(own_rec) or []
+
+        for b in from_form(biotopy_by_rec):
             bid = next_biotop_id
             next_biotop_id += 1
             biotopy_rows.append((
@@ -526,7 +596,7 @@ def main():
                     bid, o["kod_opatrenia"], o["detailny_opis_opatrenia"],
                     o["percento_z_plochy_biotopu"]))
 
-        for a in aktivity_by_rec.get(own_rec) or []:
+        for a in from_form(aktivity_by_rec):
             akt_rows.append((
                 gid, a["Aktivita"], a["Intenzita"], a["Perc_Plochy"], a["Vplyv"]))
 
@@ -569,6 +639,7 @@ def main():
               "tblHabBiotopyOpatrenia", "tblAktivity", "tblHabFotky"):
         print("   %-24s %d riadkov" % (t, counts.get(t, 0)))
     print("   %-24s %d polygónov s vyplneným [polygon_id_form]" % ("", n_linked))
+    print("   %-24s %d vlastných druhov prepojených polygónov ([is_characetristic]='%s')" % ("", n_origin, ORIGIN))
     if unmatched_mappers:
         print("\nUPOZORNENIE – mapovatelia nenájdení v tblMappers "
               "(v gis_id_origin je XX='00'):")
