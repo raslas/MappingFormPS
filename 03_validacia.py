@@ -56,8 +56,23 @@ Opravy zapisované do GPKG (pred zápisom sa vytvorí záloha):
 
 Ostatné pravidlá sa iba reportujú ako chyby (konzola + textový súbor
 SKUEV####_ValidationReport_YYYYMMDD_HHMM.txt v priečinku SKUEV####).
+
+Nahratie do QFieldCloud: ak validácia zapísala do GPKG zmeny, skript sa na
+konci opýta, či ich má nahrať do projektu SKUEV#### v QFieldCloud (len pri
+spustení v konzole). Pred nahratím overí verziu GPKG na cloude:
+  - zhodná s GPKG pred validáciou (zálohou) alebo so staršou lokálnou zálohou
+    -> na cloude nie je nič nové, súbor sa nahrá;
+  - zhodná s aktuálnym GPKG -> už je nahratý, nič sa nerobí;
+  - iná -> na cloude je verzia, ktorá lokálne nie je (napr. synchronizácia
+    z terénu); NENAHRÁ sa – treba ju stiahnuť (02_sync_changed_gpkg.py)
+    a validáciu spustiť znova.
+Po nahratí sa porovná MD5 súboru na cloude s lokálnym. Prihlasovacie údaje
+sú v .env (QFIELDCLOUD_USERNAME, QFIELDCLOUD_PASSWORD), treba balíky
+qfieldcloud-sdk a python-dotenv.
 """
 
+import glob
+import hashlib
 import math
 import os
 import re
@@ -66,6 +81,7 @@ import sqlite3
 import struct
 import sys
 from datetime import datetime
+from pathlib import Path
 
 # slovenské znaky aj v konzole s cp1252
 try:
@@ -80,6 +96,7 @@ MAPOVATEL_FILE = os.path.join(SCRIPT_DIR, "skuev_mapovatel.txt")
 MAPPING_FILE = os.path.join(SCRIPT_DIR, "tblHabMapping_kod2002_kod2023.txt")
 CATALOG_ACCDB = r"C:\sr\katalogy\OK_katalog_biotopov_79MB.accdb"
 GPKG_NAME = "MapovaniePrePS.gpkg"
+QFC_API_URL = "https://app.qfield.cloud/api/v1/"
 # biotopy bez diagnostických druhov – nepočítajú sa do komplexu pri kontrole [kod_kbx]
 # (porovnáva sa s kódom prevedeným na veľké písmená, preto .upper())
 KBX_EXEMPT_CODES = {c.upper() for c in (
@@ -552,6 +569,145 @@ def find_gpkg(skuev):
         print("Upozornenie: %s neexistuje, použijem %s." % (GPKG_NAME, fallback))
         return fallback
     sys.exit("V priečinku %s som nenašiel %s ani %s.gpkg." % (folder, GPKG_NAME, skuev))
+
+
+# ----------------------------------------------------------------------
+# Nahratie do QFieldCloud
+# ----------------------------------------------------------------------
+
+def md5_of(path):
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def checkpoint_gpkg(path):
+    """Zapíše prípadný -wal do GPKG, aby nahratý súbor obsahoval všetky zmeny.
+    Vráti False, ak -wal ostal neprázdny (súbor má otvorený napr. QGIS)."""
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        con.close()
+    wal = path + "-wal"
+    return not (os.path.exists(wal) and os.path.getsize(wal) > 0)
+
+
+def local_versions(gpkg, size):
+    """MD5 lokálnych verzií GPKG v priečinku (záloha validácie, .bak zo
+    sťahovania...) s danou veľkosťou -> {md5: názov súboru}."""
+    folder = os.path.dirname(gpkg)
+    paths = set(glob.glob(os.path.join(folder, "*.gpkg")))
+    paths |= set(glob.glob(os.path.join(folder, "*.gpkg.bak")))
+    result = {}
+    for p in sorted(paths):
+        if os.path.abspath(p) == os.path.abspath(gpkg):
+            continue
+        try:
+            if os.path.getsize(p) != size:
+                continue
+            result.setdefault(md5_of(p), os.path.basename(p))
+        except OSError:
+            continue
+    return result
+
+
+def upload_to_cloud(skuev, gpkg, backup, n_errors):
+    """Opýta sa na nahratie zapísaných zmien a po kontrole verzie na cloude
+    nahrá GPKG do projektu skuev v QFieldCloud."""
+    print("\n" + "=" * 64)
+    if not checkpoint_gpkg(gpkg):
+        print("QFieldCloud: %s-wal nie je prázdny (GPKG je otvorený napr. v QGIS) "
+              "– zatvor ho a nahraj zmeny neskôr. Nič sa nenahralo." % GPKG_NAME)
+        return
+    local_md5 = md5_of(gpkg)
+    backup_md5 = md5_of(backup)
+    if local_md5 == backup_md5:
+        print("QFieldCloud: validácia do GPKG nič nezapísala – nie je čo nahrať.")
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        print("QFieldCloud: skript nebeží v konzole – zmeny sa nenahrali.")
+        return
+    otazka = "Nahrať zapísané zmeny %s do QFieldCloud (projekt %s)%s? [yes/no]: " % (
+        os.path.basename(gpkg), skuev,
+        " – report má %d chýb" % n_errors if n_errors else "")
+    if input(otazka).strip().lower() not in ("yes", "y", "ok", "a", "ano", "áno"):
+        print("Nenahrané.")
+        return
+
+    try:
+        from dotenv import load_dotenv
+        from qfieldcloud_sdk.sdk import Client, FileTransferType
+    except ImportError as e:
+        print("QFieldCloud: chýba balík (%s) – pip install qfieldcloud-sdk "
+              "python-dotenv. Nič sa nenahralo." % e)
+        return
+    load_dotenv(os.path.join(SCRIPT_DIR, ".env"))
+    user = os.environ.get("QFIELDCLOUD_USERNAME", "")
+    password = os.environ.get("QFIELDCLOUD_PASSWORD", "")
+    if not user or not password:
+        print("QFieldCloud: v .env chýba QFIELDCLOUD_USERNAME / QFIELDCLOUD_PASSWORD. "
+              "Nič sa nenahralo.")
+        return
+
+    remote_name = os.path.basename(gpkg)
+    try:
+        print("Prihlasujem sa do QFieldCloud ako %s..." % user)
+        client = Client(url=QFC_API_URL)
+        client.login(user, password)
+        project = None
+        for proj in client.list_projects():
+            if proj["name"] == skuev and (project is None or proj["owner"] == user):
+                project = proj
+        if project is None:
+            print("QFieldCloud: projekt %s neexistuje. Nič sa nenahralo." % skuev)
+            return
+
+        # ---- kontrola verzie na cloude ----
+        def cloud_file():
+            return next((f for f in client.list_remote_files(project["id"])
+                         if f["name"].replace("\\", "/") == remote_name), None)
+
+        remote = cloud_file()
+        if remote is None:
+            print("QFieldCloud: v projekte %s nie je %s. Nič sa nenahralo."
+                  % (skuev, remote_name))
+            return
+        cloud_md5 = remote.get("md5sum")
+        last = project.get("data_last_updated_at") or remote.get("last_modified") or "?"
+        if cloud_md5 == local_md5:
+            print("QFieldCloud: na cloude už je táto verzia – nie je čo nahrať.")
+            return
+        if cloud_md5 == backup_md5:
+            print("QFieldCloud: verzia na cloude = GPKG pred validáciou – na cloude nie "
+                  "je nič nové.")
+        else:
+            known = local_versions(gpkg, remote.get("size"))
+            if cloud_md5 not in known:
+                print("QFieldCloud: NENAHRANÉ – na cloude je verzia %s, ktorá lokálne nie je "
+                      "(cloud zmenený %s; pravdepodobne nová synchronizácia z terénu).\n"
+                      "  Stiahni ju (python 02_sync_changed_gpkg.py %s) a spusti validáciu "
+                      "znova, inak by sa tieto zmeny prepísali."
+                      % (remote_name, last, skuev))
+                return
+            print("QFieldCloud: verzia na cloude = staršia lokálna verzia %s – lokálny "
+                  "GPKG je novší, na cloude nie je nič nové." % known[cloud_md5])
+
+        # ---- nahratie ----
+        size_mb = os.path.getsize(gpkg) / 1048576
+        print("Nahrávam %s (%.1f MB)..." % (remote_name, size_mb), end=" ", flush=True)
+        client.upload_file(project["id"], FileTransferType.PROJECT,
+                           Path(gpkg), Path(remote_name), show_progress=False)
+        remote = cloud_file()
+        if remote is not None and remote.get("md5sum") == local_md5:
+            print("hotovo, MD5 na cloude sa zhoduje.")
+        else:
+            print("nahraté, ale MD5 na cloude sa nezhoduje s lokálnym – skontroluj "
+                  "projekt v QFieldCloud.")
+    except Exception as e:
+        print("\nQFieldCloud: chyba – %s: %s" % (type(e).__name__, e))
 
 
 # ----------------------------------------------------------------------
@@ -1326,6 +1482,8 @@ def main():
     with open(report_path, "w", encoding="utf-8") as f:
         f.write(report + "\n")
     print("\nReport uložený do: %s" % report_path)
+
+    upload_to_cloud(skuev, gpkg, backup, sum(len(v) for v in errors.values()))
 
 
 if __name__ == "__main__":
