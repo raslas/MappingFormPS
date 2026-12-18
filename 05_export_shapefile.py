@@ -302,7 +302,7 @@ def export_site(skuev, mappers, site_mappers):
     n_linked = 0
 
     def polyname(row):
-        return "polygon_id=%s (fid=%s)" % (row["polygon_id"], row["fid"])
+        return "RECORDID=%s (fid=%s)" % (row["RECORDID"], row["fid"])
 
     def source_row(row):
         """Riadok, z ktorého sa preberajú údaje (odkaz [polygon_id_form]).
@@ -344,7 +344,6 @@ def export_site(skuev, mappers, site_mappers):
         return current
 
     for r in hlavna:
-        pid = r["polygon_id"]
         recid = r["RECORDID"]
 
         # prepojený formulár: údaje sa preberajú zo zdrojového polygónu,
@@ -360,7 +359,7 @@ def export_site(skuev, mappers, site_mappers):
             mid = mapper_code(pick(src, r, "hlavny_mapovatel"), mappers)
         xx = "%02d" % mid if mid is not None else "00"
         if mid is None:
-            warnings.append("polygon_id=%s: mapovateľ neurčený, XX='00'" % pid)
+            warnings.append("%s: mapovateľ neurčený, XX='00'" % polyname(r))
         # G1: číselná časť ID = RECORDID (jedinečný), nie polygon_id
         id_polygon = ("%s_N_%s_%03d" % (skuev, xx, recid)
                       if recid is not None else "%s_N_%s_000" % (skuev, xx))
@@ -430,15 +429,15 @@ def export_site(skuev, mappers, site_mappers):
             geom, is_multi = single_polygon(geom)
             if is_multi:
                 warnings.append(
-                    "polygon_id=%s (%s): viaccastový MultiPolygon (%d častí) – "
+                    "%s (%s): viaccastový MultiPolygon (%d častí) – "
                     "ponechaný ako multipolygon, treba opraviť v zdroji"
-                    % (pid, id_polygon, geom.GetGeometryCount()))
+                    % (polyname(r), id_polygon, geom.GetGeometryCount()))
         if geom is not None:
             feat.SetGeometry(geom)
             # plocha vždy z vlastnej geometrie (EPSG:5514 je metrický → m²)
             feat.SetField("p", round(geom.GetArea(), 2))
         else:
-            warnings.append("polygon_id=%s: chýba geometria" % pid)
+            warnings.append("%s: chýba geometria" % polyname(r))
 
         layer.CreateFeature(feat)
         feat = None

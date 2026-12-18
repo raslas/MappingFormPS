@@ -7,6 +7,11 @@ tblHabBiotopyOpatrenia a tblAktivity podľa pravidiel vo validacia.txt.
 Polygóny s vyplneným [polygon_id_form] sa nekontrolujú – ich údaje sú
 vedené na polygóne, ktorého [RECORDID] je v tomto poli uvedené, a ten sa
 kontroluje samostatne. Počet preskočených polygónov je uvedený v reporte.
+Výnimka: ak má taký polygón vlastné druhy a ich zoznam sa líši od druhov
+zdrojového polygónu, doplní sa im [kod_kbx] rovnako ako ostatným polygónom
+(podľa biotopov zdroja, ktoré export polygónu priradí; ak zdroj biotopy nemá,
+podľa vlastných). Exporty totiž vlastné druhy polygónu spájajú s druhmi
+zdroja (vlastné majú prednosť).
 Pri polygóne celom pokrytom biotopom VOD15b (100 %, bez diagnostických
 druhov) sa nekontrolujú druhy v tblHabDruhy ani pokryvnosť etáží [e0]–[e3].
 
@@ -16,6 +21,9 @@ Opravy zapisované do GPKG (pred zápisom sa vytvorí záloha):
   - prázdny [datum]           -> doplní sa z priestorovo najbližšieho polygónu s dátumom
   - [hlavny_mapovatel]        -> nastaví sa podľa skuev_mapovatel.txt,
                                  ale len ak sa od neho líši
+  - [typ_polygon] polygónu s vyplneným [polygon_id_form]
+                              -> nastaví sa podľa zdrojového polygónu
+                                 (ak ho zdroj má vyplnený a líši sa)
   - duplicitné záznamy v tblHabDruhy (zhodné [fkRECORDID], [KOD] a [etaz])
                               -> zlúčia sa do jedného záznamu bez straty
                                  vyplnených hodnôt: najvyššia [POKRYVNOST]
@@ -43,7 +51,8 @@ Opravy zapisované do GPKG (pred zápisom sa vytvorí záloha):
     z [biotop_cislo_new])     -> druhom polygónu, ktoré sú podľa Katalógu
                                  biotopov 2023 diagnostické pre menšinový
                                  biotop, sa doplní jeho kód; ak sa žiaden
-                                 nenájde, zapíše sa chyba
+                                 nenájde, zapíše sa chyba (pri polygóne
+                                 s [polygon_id_form] iba varovanie)
 
 Ostatné pravidlá sa iba reportujú ako chyby (konzola + textový súbor
 SKUEV####_ValidationReport_YYYYMMDD_HHMM.txt v priečinku SKUEV####).
@@ -832,7 +841,7 @@ def main():
                                    "[%s]=%s" % (c, r[c]) for c in diff_cols))
                                    for r in group)))
 
-    druhy = cur.execute("SELECT fid, fkRECORDID, etaz, kod_kbx, NAZOV_LAT "
+    druhy = cur.execute("SELECT fid, fkRECORDID, etaz, kod_kbx, NAZOV_LAT, KOD "
                         "FROM tblHabDruhy").fetchall()
     biotopy = cur.execute("SELECT * FROM tblHabBiotopy").fetchall()
     aktivity = cur.execute("SELECT fkRECORDID FROM tblAktivity").fetchall()
@@ -977,6 +986,74 @@ def main():
                                       for r in rows)))
         return None
 
+    def check_kbx(row, rec, rec_biotopy, linked_src=None):
+        """Komplex biotopov: aspoň jeden druh polygónu musí mať [kod_kbx]
+        z [biotop_cislo_new]; ak nemá, doplní sa podľa katalógu.
+
+        linked_src = zdrojový polygón ([polygon_id_form]) – vtedy sa
+        nenájdený diagnostický druh hlási iba ako varovanie, lebo export
+        k vlastným druhom pridá aj druhy zdroja, ktoré sa kontrolujú tam.
+        """
+        name = polyname(row)
+        # biotopy z KBX_EXEMPT_CODES sa v komplexe
+        # nepočítajú, takže 1 biotop + výnimka nevyžaduje [kod_kbx]
+        normal_biotopy = [b for b in rec_biotopy
+                          if is_empty(b["biotop_cislo_new"])
+                          or b["biotop_cislo_new"].strip().upper()
+                          not in KBX_EXEMPT_CODES]
+        if not (len(rec_biotopy) > 1 and len(normal_biotopy) > 1):
+            return
+        allowed_kbx = {b["biotop_cislo_new"].strip().upper()
+                       for b in normal_biotopy
+                       if not is_empty(b["biotop_cislo_new"])}
+        have_kbx = druhy_kbx_by_rec.get(rec, set())
+        if not allowed_kbx:
+            if linked_src is None:
+                add_error("Typ 'A' s viacerými biotopmi, žiadny nemá "
+                          "[biotop_cislo_new] pre kontrolu [kod_kbx]", name)
+            return
+        if have_kbx & allowed_kbx:
+            return
+        dovod = fill_kod_kbx(row, rec, normal_biotopy)
+        if not dovod:
+            return
+        if linked_src is None:
+            add_error("Typ 'A' s viacerými biotopmi, žiadny druh "
+                      "v tblHabDruhy nemá [kod_kbx] z [biotop_cislo_new] "
+                      "(uvedené povolené kódy)",
+                      "%s: %s (%s)" % (name, ", ".join(sorted(allowed_kbx)), dovod))
+        else:
+            warnings.append("tblHabDruhy: %s ([polygon_id_form] -> %s): žiadny "
+                            "vlastný druh nemá [kod_kbx] z biotopov %s (%s); "
+                            "[kod_kbx] budú mať len druhy prevzaté zo zdroja."
+                            % (name, polyname(linked_src),
+                               ", ".join(sorted(allowed_kbx)), dovod))
+
+    hlavna_by_pid = {}
+    for r in sorted(hlavna, key=lambda x: x["fid"]):
+        if not is_empty(r["polygon_id"]):
+            hlavna_by_pid.setdefault(str(r["polygon_id"]).strip(), r)
+
+    def form_source(row):
+        """Koncový zdrojový polygón odkazu [polygon_id_form] (ako v exportoch:
+        RECORDID, inak polygon_id; reťazec odkazov sa sleduje). None, ak
+        odkaz nevedie na iný existujúci polygón alebo tvorí cyklus."""
+        current, seen = row, {row["fid"]}
+        while not is_empty(current["polygon_id_form"]):
+            ref = str(current["polygon_id_form"]).strip()
+            parent = hlavna_by_recordid.get(ref) or hlavna_by_pid.get(ref)
+            if parent is None or parent["fid"] in seen:
+                return None
+            seen.add(parent["fid"])
+            current = parent
+        return current if current is not row else None
+
+    def druh_keys(rows):
+        """Zoznam druhov ako v exportoch: (KOD, inak NAZOV_LAT; etáž)."""
+        return {(str(d["KOD"]).strip() if d["KOD"] is not None
+                 else (d["NAZOV_LAT"] or "").strip().lower(),
+                 (d["etaz"] or "").strip().upper()) for d in rows}
+
     # [RECORDID] musí byť jedinečné: je to kľúč pre podriadené tabuľky, cieľ
     # odkazov z [polygon_id_form] aj základ zloženého RECORDID v Access DB
     # (tam je na ňom jedinečný index, takže duplicita = stratený polygón).
@@ -1049,29 +1126,51 @@ def main():
                     add_error("Typ 'A' bez záznamu v tblAktivity", name)
                 if rec not in druhy_recs and not no_species:
                     add_error("Typ 'A' bez záznamu v tblHabDruhy", name)
-                rec_biotopy = biotopy_by_rec.get(rec, [])
-                # biotopy z KBX_EXEMPT_CODES sa v komplexe
-                # nepočítajú, takže 1 biotop + výnimka nevyžaduje [kod_kbx]
-                normal_biotopy = [b for b in rec_biotopy
-                                  if is_empty(b["biotop_cislo_new"])
-                                  or b["biotop_cislo_new"].strip().upper()
-                                  not in KBX_EXEMPT_CODES]
-                if len(rec_biotopy) > 1 and len(normal_biotopy) > 1:
-                    allowed_kbx = {b["biotop_cislo_new"].strip().upper()
-                                   for b in normal_biotopy
-                                   if not is_empty(b["biotop_cislo_new"])}
-                    have_kbx = druhy_kbx_by_rec.get(rec, set())
-                    if not allowed_kbx:
-                        add_error("Typ 'A' s viacerými biotopmi, žiadny nemá "
-                                  "[biotop_cislo_new] pre kontrolu [kod_kbx]", name)
-                    elif not (have_kbx & allowed_kbx):
-                        dovod = fill_kod_kbx(row, rec, normal_biotopy)
-                        if dovod:
-                            add_error("Typ 'A' s viacerými biotopmi, žiadny druh "
-                                      "v tblHabDruhy nemá [kod_kbx] z [biotop_cislo_new] "
-                                      "(uvedené povolené kódy)",
-                                      "%s: %s (%s)" % (name, ", ".join(sorted(allowed_kbx)),
-                                                       dovod))
+                check_kbx(row, rec, biotopy_by_rec.get(rec, []))
+
+    # ---------- 3a. [typ_polygon] polygónov s [polygon_id_form] ----------
+    # Platí typ zdrojového polygónu (podľa neho sa riadia aj exporty).
+    typ_fixed = []
+    for row in hlavna:
+        if not is_form_copy(row):
+            continue
+        src = form_source(row)
+        if src is None or is_empty(src["typ_polygon"]):
+            continue
+        new_typ = src["typ_polygon"].strip()
+        old_typ = "" if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip()
+        if old_typ == new_typ:
+            continue
+        cur.execute("UPDATE tblHabHlavna SET typ_polygon = ? WHERE fid = ?",
+                    (new_typ, row["fid"]))
+        typ_fixed.append("%s: '%s' -> '%s' (podľa %s)"
+                         % (polyname(row), old_typ or "prázdne", new_typ, polyname(src)))
+    if typ_fixed:
+        fixes.append("[typ_polygon] nastavený podľa polygónu z [polygon_id_form] "
+                     "(%d záznamov): %s." % (len(typ_fixed), "; ".join(typ_fixed)))
+
+    # ---------- 3b. [kod_kbx] vlastných druhov polygónov s [polygon_id_form] ----------
+    # Export dá polygónu biotopy zdroja (ak ich zdroj nemá, vlastné) a spojí
+    # vlastné druhy s druhmi zdroja. Ak sa vlastný zoznam druhov líši od
+    # zdrojového, vlastné druhy dostanú [kod_kbx] rovnako ako iné polygóny.
+    linked_kbx = 0
+    for row in hlavna:
+        if not is_form_copy(row):
+            continue
+        rec = recordid_of(row)
+        own = druhy_by_rec.get(rec, []) if rec else []
+        src = form_source(row)
+        if not own or src is None:
+            continue
+        typ = "" if is_empty(src["typ_polygon"]) else src["typ_polygon"].strip().upper()
+        if typ != "A":
+            continue
+        src_rec = recordid_of(src)
+        if druh_keys(own) == druh_keys(druhy_by_rec.get(src_rec, [])):
+            continue
+        linked_kbx += 1
+        check_kbx(row, rec, biotopy_by_rec.get(src_rec) or biotopy_by_rec.get(rec, []),
+                  linked_src=src)
 
     # ---------- 4. biotop_cislo_new – kontrola a doplnenie biotop_cislo ----------
     biotopy_new_recs = {str(r["fkRECORDID"]) for r in biotopy
@@ -1194,8 +1293,9 @@ def main():
     lines.append("Validácia %s – %s" % (skuev, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     lines.append("Súbor: %s" % gpkg)
     lines.append("Záloha: %s" % backup)
-    lines.append("Nekontrolované polygóny s vyplneným [polygon_id_form]: %d"
-                 % len(skipped_form))
+    lines.append("Nekontrolované polygóny s vyplneným [polygon_id_form]: %d "
+                 "(z toho %d s vlastným odlišným zoznamom druhov – kontrolovaný iba [kod_kbx])"
+                 % (len(skipped_form), linked_kbx))
     lines.append("")
     lines.append("=== OPRAVY (%d) ===" % len(fixes))
     lines.extend(fixes if fixes else ["(žiadne)"])

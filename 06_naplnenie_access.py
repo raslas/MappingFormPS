@@ -342,7 +342,7 @@ def main():
             hlavna_by_pid.setdefault(str(r["polygon_id"]).strip(), r)
 
     def polyname(row):
-        return "polygon_id=%s (fid=%s)" % (row["polygon_id"], row["fid"])
+        return "RECORDID=%s (fid=%s)" % (row["RECORDID"], row["fid"])
 
     def source_row(row):
         """Riadok, z ktorého sa preberajú údaje (odkaz [polygon_id_form]).
