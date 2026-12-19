@@ -21,9 +21,22 @@ Opravy zapisované do GPKG (pred zápisom sa vytvorí záloha):
   - prázdny [datum]           -> doplní sa z priestorovo najbližšieho polygónu s dátumom
   - [hlavny_mapovatel]        -> nastaví sa podľa skuev_mapovatel.txt,
                                  ale len ak sa od neho líši
-  - [typ_polygon] polygónu s vyplneným [polygon_id_form]
-                              -> nastaví sa podľa zdrojového polygónu
-                                 (ak ho zdroj má vyplnený a líši sa)
+  - [typ_polygon]             -> nastaví sa podľa biotopov polygónu: 'A', ak má
+                                 nelesný biotop (kód nezačína na LES) národného
+                                 alebo európskeho významu, inak 'B' (aj bez
+                                 biotopov). Významný je kód 2023, ktorý má
+                                 v Katalógu 2023 (botany_app.sqlite) príznak
+                                 „národný“ alebo kód Natura 2000 A ZÁROVEŇ
+                                 niektorý jeho kód 2002 (prevodník) je v prílohe
+                                 č. 1 vyhlášky 170/2021 Z. z. (biotopy_vyhlaska_
+                                 170_2021.txt) – napr. VOD15b má príznak len
+                                 v katalógu, preto významný nie je; naopak VOD03
+                                 (= Vo 7 v časti B vyhlášky) je významný, hoci ho
+                                 katalóg (2023) neoznačuje. Nadradené
+                                 kódy bez príznaku (VOD01, LKP10...) a skupiny
+                                 (XX, LKP, Z...) významné nie sú. Polygón
+                                 s vyplneným [polygon_id_form] dostane typ
+                                 zdrojového polygónu.
   - duplicitné záznamy v tblHabDruhy (zhodné [fkRECORDID], [KOD] a [etaz])
                               -> zlúčia sa do jedného záznamu bez straty
                                  vyplnených hodnôt: najvyššia [POKRYVNOST]
@@ -71,6 +84,7 @@ sú v .env (QFIELDCLOUD_USERNAME, QFIELDCLOUD_PASSWORD), treba balíky
 qfieldcloud-sdk a python-dotenv.
 """
 
+import collections
 import glob
 import hashlib
 import math
@@ -95,6 +109,14 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MAPOVATEL_FILE = os.path.join(SCRIPT_DIR, "skuev_mapovatel.txt")
 MAPPING_FILE = os.path.join(SCRIPT_DIR, "tblHabMapping_kod2002_kod2023.txt")
 CATALOG_ACCDB = r"C:\sr\katalogy\OK_katalog_biotopov_79MB.accdb"
+# [typ_polygon]: Katalóg 2023 s príznakmi významu (národný / Natura 2000)
+# a príloha č. 1 vyhlášky 170/2021 Z. z. (kódy 2002) – musia platiť obe
+BOTANY_DB = r"C:\wamp64\www\bot\data\botany_app.sqlite"
+VYHLASKA_FILE = os.path.join(SCRIPT_DIR, "biotopy_vyhlaska_170_2021.txt")
+# Významné aj bez príznaku v katalógu: VOD03 = Vo 7 Makrofytná vegetácia plytkých
+# stojatých vôd (časť B vyhlášky v znení od 1. 1. 2025; katalóg vyšiel v 2023).
+# VOD02 (čiastočne Vo 2) ostáva nevýznamný. Rozhodnutie zadávateľa 2026-12-19.
+EXTRA_IMPORTANT = {"VOD03"}
 GPKG_NAME = "MapovaniePrePS.gpkg"
 QFC_API_URL = "https://app.qfield.cloud/api/v1/"
 # biotopy bez diagnostických druhov – nepočítajú sa do komplexu pri kontrole [kod_kbx]
@@ -356,6 +378,62 @@ def species_keys(name, groups):
     for k in list(keys):
         keys |= groups.get(k, set())
     return keys
+
+
+def load_catalog_flagged(path):
+    """Kódy Katalógu 2023 (veľkými písmenami) s príznakom národného
+    významu alebo s kódom Natura 2000 (botany_app.sqlite)."""
+    import json
+    if not os.path.isfile(path):
+        raise OSError("súbor neexistuje")
+    con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    try:
+        rows = con.execute("SELECT code, details_json FROM biotopes "
+                           "WHERE source = 'katalog'").fetchall()
+    finally:
+        con.close()
+    if not rows:
+        raise ValueError("tabuľka biotopes nemá záznamy Katalógu 2023")
+    result = set()
+    for code, details in rows:
+        d = json.loads(details or "{}")
+        if d.get("national") or d.get("natura_code"):
+            result.add(code.strip().upper())
+    return result
+
+
+def load_decree_codes(path, kod_mapping):
+    """Kódy 2023 (veľkými písmenami), ktorých niektorý kód 2002 z prevodníka
+    (kod_mapping) je v prílohe č. 1 vyhlášky 170/2021 Z. z. (časť A aj B)."""
+    decree = set()
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 2 and parts[0].strip() in ("A", "B"):
+                decree.add(re.sub(r"\s+", "", parts[1]).upper())
+    if not decree:
+        raise ValueError("súbor neobsahuje žiadne kódy biotopov")
+    return {k2023 for k2023, olds in kod_mapping.items()
+            if any(re.sub(r"\s+", "", o).upper() in decree for o in olds)}
+
+
+def load_important_biotopes(botany_path, decree_path, kod_mapping):
+    """Biotopy národného/európskeho významu = príznak v Katalógu 2023
+    a zároveň oporu vo vyhláške 170/2021 (cez kód 2002)."""
+    return ((load_catalog_flagged(botany_path)
+             & load_decree_codes(decree_path, kod_mapping))
+            | EXTRA_IMPORTANT)
+
+
+def typ_from_biotopes(codes, important):
+    """'A' ak je medzi kódmi nelesný biotop národného/európskeho významu, inak 'B'."""
+    for kod in codes:
+        k = "" if is_empty(kod) else str(kod).strip().upper()
+        if k and not k.startswith("LES") and k in important:
+            return "A"
+    return "B"
 
 
 def load_diag_species(path):
@@ -633,7 +711,11 @@ def upload_to_cloud(skuev, gpkg, backup, n_errors):
     otazka = "Nahrať zapísané zmeny %s do QFieldCloud (projekt %s)%s? [yes/no]: " % (
         os.path.basename(gpkg), skuev,
         " – report má %d chýb" % n_errors if n_errors else "")
-    if input(otazka).strip().lower() not in ("yes", "y", "ok", "a", "ano", "áno"):
+    try:
+        answer = input(otazka).strip().lower()
+    except EOFError:            # vstup nie je k dispozícii -> ako „nie“
+        answer = ""
+    if answer not in ("yes", "y", "ok", "a", "ano", "áno"):
         print("Nenahrané.")
         return
 
@@ -1210,6 +1292,56 @@ def main():
                  else (d["NAZOV_LAT"] or "").strip().lower(),
                  (d["etaz"] or "").strip().upper()) for d in rows}
 
+    # ---------- 2b. [typ_polygon] podľa biotopov ----------
+    # 'A' = polygón s nelesným biotopom národného/európskeho významu, inak 'B';
+    # polygón s [polygon_id_form] dostane typ zdroja (podľa neho sa riadia aj
+    # exporty). Kontroly nižšie už pracujú s novým typom (typ_of).
+    try:
+        important_biotopes = load_important_biotopes(
+            BOTANY_DB, VYHLASKA_FILE, load_kod_mapping(MAPPING_FILE))
+    except Exception as e:
+        important_biotopes = None
+        add_error("Katalóg (botany_app.sqlite), zoznam z vyhlášky 170/2021 alebo "
+                  "prevodník kódov sa nedá čítať – [typ_polygon] sa nenastavil "
+                  "podľa biotopov", "%s: %s" % (type(e).__name__, e))
+
+    def own_typ(row):
+        if important_biotopes is None:   # bez zoznamu ostáva zapísaný typ
+            return None if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip().upper()
+        rec = recordid_of(row)
+        codes = [b["biotop_cislo_new"] for b in biotopy_by_rec.get(rec, [])] if rec else []
+        return typ_from_biotopes(codes, important_biotopes)
+
+    typ_by_fid = {}
+    typ_changed = collections.Counter()
+    typ_fixed = []
+    for row in hlavna:
+        src = form_source(row) if is_form_copy(row) else None
+        new_typ = own_typ(src if src is not None else row)
+        typ_by_fid[row["fid"]] = new_typ
+        old_typ = "" if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip()
+        if new_typ is None or old_typ == new_typ:
+            continue
+        cur.execute("UPDATE tblHabHlavna SET typ_polygon = ? WHERE fid = ?",
+                    (new_typ, row["fid"]))
+        typ_changed["%s->%s" % (old_typ or "prázdne", new_typ)] += 1
+        typ_fixed.append("%s: '%s' -> '%s'%s"
+                         % (polyname(row), old_typ or "prázdne", new_typ,
+                            " (podľa %s)" % polyname(src) if src is not None else ""))
+    if typ_fixed:
+        fixes.append("[typ_polygon] nastavený podľa biotopov (A = nelesný biotop národného "
+                     "alebo európskeho významu podľa vyhlášky 170/2021) – %d záznamov "
+                     "(%s): %s."
+                     % (len(typ_fixed), ", ".join("%s: %d" % kv for kv in
+                                                  sorted(typ_changed.items())),
+                        "; ".join(typ_fixed)))
+
+    def typ_of(row):
+        """Platný [typ_polygon] (po úprave) veľkými písmenami, alebo None."""
+        if row["fid"] in typ_by_fid:
+            return typ_by_fid[row["fid"]]
+        return None if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip().upper()
+
     # [RECORDID] musí byť jedinečné: je to kľúč pre podriadené tabuľky, cieľ
     # odkazov z [polygon_id_form] aj základ zloženého RECORDID v Access DB
     # (tam je na ňom jedinečný index, takže duplicita = stratený polygón).
@@ -1227,7 +1359,7 @@ def main():
         name = polyname(row)
         rec = recordid_of(row)
 
-        typ = None if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip().upper()
+        typ = typ_of(row)
         if typ is None:
             add_error("Prázdny [typ_polygon] (povolené 'A'/'B')", name)
         elif typ not in ("A", "B"):
@@ -1284,27 +1416,6 @@ def main():
                     add_error("Typ 'A' bez záznamu v tblHabDruhy", name)
                 check_kbx(row, rec, biotopy_by_rec.get(rec, []))
 
-    # ---------- 3a. [typ_polygon] polygónov s [polygon_id_form] ----------
-    # Platí typ zdrojového polygónu (podľa neho sa riadia aj exporty).
-    typ_fixed = []
-    for row in hlavna:
-        if not is_form_copy(row):
-            continue
-        src = form_source(row)
-        if src is None or is_empty(src["typ_polygon"]):
-            continue
-        new_typ = src["typ_polygon"].strip()
-        old_typ = "" if is_empty(row["typ_polygon"]) else row["typ_polygon"].strip()
-        if old_typ == new_typ:
-            continue
-        cur.execute("UPDATE tblHabHlavna SET typ_polygon = ? WHERE fid = ?",
-                    (new_typ, row["fid"]))
-        typ_fixed.append("%s: '%s' -> '%s' (podľa %s)"
-                         % (polyname(row), old_typ or "prázdne", new_typ, polyname(src)))
-    if typ_fixed:
-        fixes.append("[typ_polygon] nastavený podľa polygónu z [polygon_id_form] "
-                     "(%d záznamov): %s." % (len(typ_fixed), "; ".join(typ_fixed)))
-
     # ---------- 3b. [kod_kbx] vlastných druhov polygónov s [polygon_id_form] ----------
     # Export dá polygónu biotopy zdroja (ak ich zdroj nemá, vlastné) a spojí
     # vlastné druhy s druhmi zdroja. Ak sa vlastný zoznam druhov líši od
@@ -1318,8 +1429,7 @@ def main():
         src = form_source(row)
         if not own or src is None:
             continue
-        typ = "" if is_empty(src["typ_polygon"]) else src["typ_polygon"].strip().upper()
-        if typ != "A":
+        if typ_of(src) != "A":
             continue
         src_rec = recordid_of(src)
         if druh_keys(own) == druh_keys(druhy_by_rec.get(src_rec, [])):
@@ -1398,8 +1508,7 @@ def main():
         if b["biotop_cislo"].strip().upper().startswith(("X", "LS")):
             continue
         parent = hlavna_by_rec.get(str(b["fkRECORDID"]) if b["fkRECORDID"] is not None else "")
-        parent_typ = (None if parent is None or is_empty(parent["typ_polygon"])
-                      else parent["typ_polygon"].strip().upper())
+        parent_typ = None if parent is None else typ_of(parent)
         if parent_typ != "A":
             continue
         # biotopy polygónu s vyplneným [polygon_id_form] sa nekontrolujú

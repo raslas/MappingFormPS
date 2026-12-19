@@ -1,0 +1,115 @@
+# Zoznam biotopov európskeho (A) a národného (B) významu
+# Príloha č. 1 vyhlášky MŽP SR č. 170/2021 Z. z. (znenie účinné od 1. 1. 2025, zoznam
+# zhodný s pôvodným znením), https://static.slov-lex.sk/pdf/SK/ZZ/2021/170/ZZ_2021_170_20250101.pdf
+# Kódy sú z Katalógu biotopov 2002; na kódy 2023 sa prevádzajú cez
+# tblHabMapping_kod2002_kod2023.txt. Používa 03_validacia.py pre [typ_polygon].
+cast	kod_2002	nazov
+A	Sl 1	Vnútrozemské slaniská a slané lúky
+A	Sl 2	Karpatské travertínové slaniská
+A	Sl 3	Panónske slané stepi a slaniská
+A	Pi 1	Vnútrozemské panónske pieskové duny
+A	Pi 2	Suchomilné travinno-bylinné porasty na vápnitých pieskoch
+A	Pi 4	Pionierske spoločenstvá plytkých silikátových pôd
+A	Pi 5	Pionierske porasty zväzu Alysso-Sedion albi na plytkých karbonátových a bázických substrátoch
+A	Vo 1	Oligotrofné až mezotrofné stojaté vody s vegetáciou tried Littorelletea uniflorae a/alebo Isoëto-Nanojuncetea
+A	Vo 2	Prirodzené eutrofné a mezotrofné stojaté vody s vegetáciou plávajúcich a/alebo ponorených cievnatých rastlín typu Magnopotamion alebo Hydrocharion
+A	Vo 3	Prirodzené dystrofné stojaté vody
+A	Vo 4	Nížinné až horské vodné toky s vegetáciou zväzu Ranunculion fluitantis a Callitricho- Batrachion
+A	Vo 5	Oligotrofné až mezotrofné vody s bentickou vegetáciou chár
+A	Br 2	Horské vodné toky a bylinná vegetácia pozdĺž ich brehov
+A	Br 3	Horské vodné toky a ich drevinová vegetácia s myrikovkou nemeckou (Myricaria germanica)
+A	Br 4	Horské vodné toky a ich drevinová vegetácia s vŕbou sivou (Salix eleagnos)
+A	Br 5	Rieky s bahnitými až piesočnatými brehmi s vegetáciou zväzov Chenopodion rubri p.p. a Bidention p.p.
+A	Br 6	Brehové porasty deväťsilov
+A	Br 7	Bylinné lemové spoločenstvá nížinných riek
+A	Kr 1	Vresoviská
+A	Kr 2	Porasty borievky obyčajnej
+A	Kr 4	Spoločenstvá subalpínskych krovín
+A	Kr 5	Nízke subalpínske kroviny
+A	Kr 6	Xerotermné kroviny
+A	Kr 10	Kosodrevina
+A	Al 1	Alpínske travinno-bylinné porasty na silikátovom podklade
+A	Al 2	Alpínske snehové výležiská na silikátovom podklade
+A	Al 3	Alpínske a subalpínske vápnomilné travinno- bylinné porasty
+A	Al 4	Alpínske snehové výležiská na vápnitom podklade
+A	Al 5	Vysokobylinnné spoločenstvá alpínskeho stupňa
+A	Al 9	Vresoviská a spoločenstvá kríčkov v subalpínskom a alpínskom stupni
+A	Tr 1	Suchomilné travinno-bylinné a krovinové porasty na vápnitom substráte
+A	Tr 1.1	Suchomilné travinno-bylinné a krovinové porasty na vápnitom substráte s významným výskytom druhov čeľade Orchidaceae
+A	Tr 2	Subpanónske travinno-bylinné porasty
+A	Tr 3	Panónske travinno-bylinné porasty na spraši
+A	Tr 4	Panónske travinno-bylinné porasty na pieskoch
+A	Tr 5	Suché a dealpínske travinno-bylinné porasty
+A	Tr 8	Kvetnaté vysokohorské a horské psicové porasty na silikátovom substráte
+A	Lk 1	Nížinné a podhorské kosné lúky
+A	Lk 2	Horské kosné lúky
+A	Lk 4	Bezkolencové lúky
+A	Lk 5	Vysokobylinné spoločenstvá na vlhkých lúkach
+A	Lk 8	Aluviálne lúky zväzu Cnidion venosi
+A	Ra 1	Aktívne vrchoviská
+A	Ra 2	Degradované vrchoviská schopné prirodzenej obnovy
+A	Ra 3	Prechodné rašeliniská a trasoviská
+A	Ra 4	Depresie na rašelinných substrátoch s Rhynchospora alba
+A	Ra 5	Vápnité slatiny s maricou pílkatou a druhmi zväzu Caricion davallianae
+A	Ra 6	Slatiny s vysokým obsahom báz
+A	Pr 3	Penovcové prameniská
+A	Sk 1	Karbonátové skalné steny a svahy so štrbinovou vegetáciou
+A	Sk 2	Silikátové skalné steny a svahy so štrbinovou vegetáciou
+A	Sk 3	Silikátové sutiny v montánnom až alpínskom stupni
+A	Sk 4	Karbonátové sutiny v montánnom až alpínskom stupni
+A	Sk 5	Nespevnené silikátové sutiny v kolínnom stupni
+A	Sk 6	Nespevnené karbonátové skalné sutiny v montánnom až kolínnom stupni
+A	Sk 8	Nesprístupnené jaskynné útvary
+A	Ls 1.1	Vŕbovo-topoľové nížinné lužné lesy
+A	Ls 1.2	Dubovo-brestovo-jaseňové nížinné lužné lesy
+A	Ls 1.3	Jaseňovo-jelšové podhorské lužné lesy
+A	Ls 1.4	Horské jelšové lužné lesy
+A	Ls 2.2	Dubovo-hrabové lesy panónske
+A	Ls 2.31	Dubovo-hrabové lesy lipové
+A	Ls 2.33	Dubovo-hrabové lesy lipové
+A	Ls 3.1	Teplomilné submediteránne dubové lesy
+A	Ls 3.2	Teplomilné ponticko-panónske dubové lesy na spraši a piesku
+A	Ls 3.3	Dubové nátržníkové lesy
+A	Ls 3.4	Dubovo-cerové lesy
+A	Ls 3.52	Sucho a kyslomilné dubové lesy
+A	Ls 3.6	Vlhko a kyslomilné brezovo-dubové lesy
+A	Ls 4	Lipovo-javorové sutinové lesy
+A	Ls 5.1	Bukové a jedľovo-bukové kvetnaté lesy
+A	Ls 5.2	Kyslomilné bukové lesy
+A	Ls 5.3	Javorovo-bukové horské lesy
+A	Ls 5.4	Vápnomilné bukové lesy
+A	Ls 6.2	Reliktné vápnomilné borovicové a smrekovcové lesy
+A	Ls 6.4	Lišajníkové borovicové lesy
+A	Ls 7.1	Rašeliniskové brezové lesíky
+A	Ls 7.2	Rašeliniskové borovicové lesy
+A	Ls 7.3	Rašeliniskové smrekové lesy
+A	Ls 9.1	Smrekové lesy čučoriedkové
+A	Ls 9.2	Smrekové lesy vysokobylinné
+A	Ls 9.3	Podmáčané smrekové lesy
+A	Ls 9.4	Smrekovcovo-limbové lesy
+A	Ls 10	Panónske topoľové lesy s borievkou
+B	Sl 4	Subhalínne travinné biotopy
+B	Pi 3	Pionierske porasty na silikátových pôdach
+B	Vo 7	Makrofytná vegetácia plytkých stojatých vôd (Ranunculion aquatilis)
+B	Kr 8	Vŕbové kroviny stojatých vôd
+B	Kr 9	Vŕbové kroviny na zaplavovaných brehoch vôd
+B	Al 6	Vysokosteblové spoločenstvá horských nív na silikátovom podklade
+B	Al 7	Vysokosteblové spoločenstvá vlhkých skalnatých žľabov na karbonátovom podklade
+B	Al 8	Horské vysokosteblové spoločenstvá na suchších a teplejších svahoch
+B	Tr 6	Teplomilné lemy
+B	Tr 7	Mezofilné lemy
+B	Lk 3	Mezofilné pasienky a spásané lúky
+B	Lk 6	Podmáčané lúky horských a podhorských oblastí
+B	Lk 7	Psiarkové aluviálne lúky
+B	Lk 9	Zaplavované travinné spoločenstvá
+B	Lk 10	Vegetácia vysokých ostríc
+B	Lk 12	Trstinové spoločenstvá brakických a alkalických vôd
+B	Pr 1	Prameniská horského a subalpínskeho stupňa na nevápencových horninách
+B	Pr 2	Prameniská nížin a pahorkatín na nevápencových horninách
+B	Ls 2.1	Dubovo-hrabové lesy karpatské
+B	Ls 2.32	Dubovo-hrabové lesy lipové
+B	Ls 3.51	Sucho- a kyslomilné dubové lesy
+B	Ls 6.1	Kyslomilné borovicové a dubovo-borovicové lesy
+B	Ls 6.3	Lesostepné borovicové lesy
+B	Ls 7.4	Slatinné jelšové lesy
+B	Ls 8.0	Jedľové a jedľovo-smrekové lesy
